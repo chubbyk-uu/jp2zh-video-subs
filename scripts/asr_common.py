@@ -236,10 +236,12 @@ def drop_adjacent_near_duplicates(
 
 
 def resolve_overlaps(entries: list[SubtitleEntry]) -> list[SubtitleEntry]:
-    ordered = sorted(entries, key=lambda item: (item.start, item.end))
-    for previous, current in zip(ordered, ordered[1:]):
-        if previous.end > current.start and current.start > previous.start:
-            previous.end = current.start
+    ordered = sorted(entries, key=lambda item: item.start)
+    group_start = next_start = float("inf")
+    for entry in reversed(ordered):
+        if entry.start < group_start:
+            next_start, group_start = group_start, entry.start
+        entry.end = min(entry.end, next_start)
     return ordered
 
 

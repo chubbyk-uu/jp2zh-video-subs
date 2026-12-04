@@ -202,7 +202,7 @@ def gender_probabilities(
             audio.seek(lo)
             samples = audio.read(hi - lo, dtype="float32", always_2d=True).mean(axis=1)
             if sr != 16000:
-                samples = resample_poly(samples, 16000 // factor, sr // factor)
+                samples = resample_poly(samples, 16000 // factor, sr // factor).astype("float32", copy=False)
             seg = torch.from_numpy(samples).unsqueeze(0).to(device)
             prob = F.softmax(model(seg), dim=1)[0]
             out[entry.index] = (float(prob[0]), float(prob[1]))

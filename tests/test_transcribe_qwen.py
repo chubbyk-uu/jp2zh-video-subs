@@ -2068,3 +2068,200 @@ def test_replay_infers_anime_and_vad_only_from_dump(monkeypatch, tmp_path):
     transcribe_main()
     assert output.read_text(encoding="utf-8").count("-->") == 1
     assert "前。次。" in output.read_text(encoding="utf-8")
+
+
+def test_mixed_stepdown_keeps_cues_in_empty_subframe_and_raw_replay(monkeypatch):
+    import transcribe_ja_srt_qwen as asr
+
+    def result(text, items):
+        return types.SimpleNamespace(text=text, language="Japanese", time_stamps=types.SimpleNamespace(items=items))
+
+    batches = iter([
+        [result("前半台詞。後半台詞。", [_RawItem("前半台詞", .1, .8), _RawItem("後半台詞", 2.5, 3.2)])],
+        [result("訂正台詞。", [_RawItem("訂正台詞", .1, .8)]), result("", [])],
+    ])
+    model = types.SimpleNamespace(generation_config=types.SimpleNamespace(), transcribe=lambda **_: next(batches))
+    factory = types.SimpleNamespace(from_pretrained=lambda *args, **kwargs: model)
+    monkeypatch.setitem(sys.modules, "qwen_asr", types.SimpleNamespace(Qwen3ASRModel=factory))
+    monkeypatch.setattr(asr, "load_full_audio", lambda _: (np.zeros(64000, dtype=np.float32), 16000))
+    monkeypatch.setattr(asr, "build_qwen_jobs", lambda *_: ([ChunkJob(0, 4, 0, 4)], "whisperseg"))
+    monkeypatch.setattr(asr, "_time_aligned_job", lambda job, items, args: ({"status": "COLLAPSED"}, {}, items))
+    monkeypatch.setattr(asr, "reframe_collapsed_jobs", lambda *_: [
+        ChunkJob(0, 2, 0, 2, retry_parent=0), ChunkJob(2, 4, 2, 4, retry_parent=0),
+    ])
+    args = asr.build_parser().parse_args(["audio.wav", "out.srt", "--phrase-max-chars", "4", "--stepdown"])
+    asr.normalize_runtime_args(args)
+    entries, chunks, raw = transcribe_qwen(args)
+    assert [e.text for e in entries] == ["訂正台詞。", "後半台詞。"]
+    assert asr.entries_from_raw(raw, args) == entries
+    assert sum(chunk["segments"] for chunk in asr.production_metadata_chunks(raw, chunks)) == 2
+
+
+def test_partial_stepdown_replaces_only_covered_subframe_and_preserves_later_cues(monkeypatch):
+    import transcribe_ja_srt_qwen as asr
+
+    def result(text, items):
+        return types.SimpleNamespace(text=text, language="Japanese", time_stamps=types.SimpleNamespace(items=items))
+
+    batches = iter([
+        [result("前半台詞。後半台詞。", [_RawItem("前半台詞", 0.5, 1.5), _RawItem("後半台詞", 5.0, 7.0)])],
+        [result("訂正前半。", [_RawItem("訂正前半", 0.5, 1.5)])],
+    ])
+    model = types.SimpleNamespace(generation_config=types.SimpleNamespace(), transcribe=lambda **_: next(batches))
+    factory = types.SimpleNamespace(from_pretrained=lambda *args, **kwargs: model)
+    monkeypatch.setitem(sys.modules, "qwen_asr", types.SimpleNamespace(Qwen3ASRModel=factory))
+    monkeypatch.setattr(asr, "load_full_audio", lambda _: (np.zeros(16000 * 8, dtype=np.float32), 16000))
+    monkeypatch.setattr(asr, "build_qwen_jobs", lambda *_: ([ChunkJob(0.0, 8.0, 0.0, 8.0)], "whisperseg"))
+    monkeypatch.setattr(asr, "_time_aligned_job", lambda job, items, args: ({"status": "COLLAPSED"}, {}, items))
+    monkeypatch.setattr(asr, "reframe_collapsed_jobs", lambda *_: [ChunkJob(0.0, 2.0, 0.0, 2.0, retry_parent=0)])
+    args = asr.build_parser().parse_args(["audio.wav", "out.srt", "--phrase-max-chars", "4", "--stepdown"])
+    asr.normalize_runtime_args(args)
+    entries, chunks, raw = transcribe_qwen(args)
+    assert [e.text for e in entries] == ["訂正前半。", "後半台詞。"]
+    assert asr.entries_from_raw(raw, args) == entries
+    assert sum(chunk["segments"] for chunk in asr.production_metadata_chunks(raw, chunks)) == 2
+
+
+def test_duration_sorted_order_longest_first_and_stable_ties():
+    from transcribe_ja_srt_qwen import duration_sorted_order
+
+    durations = [1.0, 4.0, 2.0, 4.0, 0.5]
+    assert duration_sorted_order(durations, lambda x: x) == [1, 3, 2, 0, 4]
+    assert duration_sorted_order([], lambda x: x) == []
+
+
+def test_transcribe_qwen_batches_longest_first_and_restores_chronological_order(monkeypatch):
+    import transcribe_ja_srt_qwen as asr
+
+    seen_batches: list[list[float]] = []
+    texts_by_len = {16000: "短い。", 48000: "長い台詞。", 32000: "中くらい。"}
+
+    def fake_transcribe(*, audio, language, return_time_stamps, context):
+        seen_batches.append([round(len(clip) / float(sr), 1) for clip, sr in audio])
+        out = []
+        for clip, _sr in audio:
+            text = texts_by_len[len(clip)]
+            out.append(types.SimpleNamespace(
+                text=text,
+                language="Japanese",
+                time_stamps=types.SimpleNamespace(items=[_RawItem(text[:-1], 0.1, 0.6)]),
+            ))
+        return out
+
+    model = types.SimpleNamespace(generation_config=types.SimpleNamespace(), transcribe=fake_transcribe)
+    factory = types.SimpleNamespace(from_pretrained=lambda *args, **kwargs: model)
+    monkeypatch.setitem(sys.modules, "qwen_asr", types.SimpleNamespace(Qwen3ASRModel=factory))
+    monkeypatch.setattr(asr, "load_full_audio", lambda _: (np.zeros(16000 * 10, dtype=np.float32), 16000))
+    jobs = [
+        ChunkJob(0.0, 1.0, 0.0, 1.0),
+        ChunkJob(2.0, 5.0, 2.0, 5.0),
+        ChunkJob(6.0, 8.0, 6.0, 8.0),
+    ]
+    monkeypatch.setattr(asr, "build_qwen_jobs", lambda *_: (jobs, "whisperseg"))
+    args = asr.build_parser().parse_args(["audio.wav", "out.srt", "--batch-size", "2"])
+    asr.normalize_runtime_args(args)
+    entries, chunks, raw = transcribe_qwen(args)
+
+    assert seen_batches == [[3.0, 2.0], [1.0]]
+    assert [e.text for e in entries] == ["短い。", "長い台詞。", "中くらい。"]
+    assert [(c.start, c.end) for c in chunks] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
+    assert [(c["start"], c["end"]) for c in raw["chunks"]] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
+    assert asr.entries_from_raw(raw, args) == entries
+
+
+def test_transcribe_anime_batches_longest_first_and_restores_chronological_order(monkeypatch):
+    import transcribe_ja_srt_qwen as asr
+
+    seen_gen_batches: list[list[float]] = []
+    seen_align_batches: list[list[float]] = []
+    texts_by_len = {16000: "短い。", 48000: "長い台詞。", 32000: "中くらい。"}
+
+    class FakeTensor:
+        def __init__(self, lengths):
+            self.lengths = lengths
+
+        def to(self, *_args, **_kwargs):
+            return self
+
+    class FakeProcessor:
+        @classmethod
+        def from_pretrained(cls, *_args, **_kwargs):
+            return cls()
+
+        def __call__(self, clips, **_kwargs):
+            lengths = [len(c) for c in clips]
+            seen_gen_batches.append([round(n / 16000.0, 1) for n in lengths])
+            return types.SimpleNamespace(input_features=FakeTensor(lengths))
+
+        def batch_decode(self, ids, **_kwargs):
+            return [texts_by_len[n] for n in ids]
+
+    class FakeWhisperModel:
+        @classmethod
+        def from_pretrained(cls, *_args, **_kwargs):
+            return cls()
+
+        def to(self, *_args, **_kwargs):
+            return self
+
+        def generate(self, *, input_features, **_kwargs):
+            return list(input_features.lengths)
+
+    class FakeAligner:
+        @classmethod
+        def from_pretrained(cls, *_args, **_kwargs):
+            return cls()
+
+        def align(self, *, audio, text, language):
+            seen_align_batches.append([round(len(clip) / float(sr), 1) for clip, sr in audio])
+            return [
+                types.SimpleNamespace(items=[_RawItem(t[:-1], 0.1, 0.6)])
+                for t in text
+            ]
+
+    from contextlib import nullcontext
+
+    fake_torch = types.SimpleNamespace(
+        float16="float16",
+        float32="float32",
+        bfloat16="bfloat16",
+        cuda=types.SimpleNamespace(is_available=lambda: False, OutOfMemoryError=RuntimeError),
+        no_grad=nullcontext,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(
+            WhisperForConditionalGeneration=FakeWhisperModel,
+            WhisperProcessor=FakeProcessor,
+        ),
+    )
+    qwen_pkg = types.ModuleType("qwen_asr")
+    qwen_pkg.__path__ = []
+    qwen_inf = types.ModuleType("qwen_asr.inference")
+    qwen_inf.__path__ = []
+    qwen_fa = types.ModuleType("qwen_asr.inference.qwen3_forced_aligner")
+    qwen_fa.Qwen3ForcedAligner = FakeAligner
+    monkeypatch.setitem(sys.modules, "qwen_asr", qwen_pkg)
+    monkeypatch.setitem(sys.modules, "qwen_asr.inference", qwen_inf)
+    monkeypatch.setitem(sys.modules, "qwen_asr.inference.qwen3_forced_aligner", qwen_fa)
+    monkeypatch.setattr(asr, "load_full_audio", lambda _: (np.zeros(16000 * 10, dtype=np.float32), 16000))
+    jobs = [
+        ChunkJob(0.0, 1.0, 0.0, 1.0),
+        ChunkJob(2.0, 5.0, 2.0, 5.0),
+        ChunkJob(6.0, 8.0, 6.0, 8.0),
+    ]
+    monkeypatch.setattr(asr, "build_whisperseg_jobs", lambda *_: jobs)
+    args = asr.build_parser().parse_args([
+        "audio.wav", "out.srt", "--text-backend", "anime", "--batch-size", "2", "--device", "cpu",
+    ])
+    asr.normalize_runtime_args(args)
+    entries, chunks, raw = asr.transcribe_anime(args)
+
+    assert seen_gen_batches == [[3.0, 2.0], [1.0]]
+    assert seen_align_batches == [[3.0, 2.0], [1.0]]
+    assert [e.text for e in entries] == ["短い。", "長い台詞。", "中くらい。"]
+    assert [(c.start, c.end) for c in chunks] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
+    assert [(c["start"], c["end"]) for c in raw["chunks"]] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
+    assert asr.entries_from_raw(raw, args) == entries

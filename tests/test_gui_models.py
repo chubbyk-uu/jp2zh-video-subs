@@ -159,3 +159,48 @@ def test_unavailable_models_are_counted_by_model_not_required_file(tmp_path):
         "galtransl-7b": ModelInstallState.MISSING,
     }
     assert len(missing_model_files(config, tmp_path)) > len(unavailable)
+
+
+def test_gui_config_opencc_profile_and_glossary_commands_and_validation(tmp_path):
+    glossary = tmp_path / "terms.txt"
+    glossary.write_text("契約->约定\n", encoding="utf-8")
+
+    command = GuiConfig(
+        translator=TranslatorPreset.GALTRANSL,
+        target_language=TargetLanguage.TRADITIONAL_CHINESE,
+        opencc_config="s2twp",
+        glossary_path=glossary,
+    ).build_command(Path("a.mp4"), Path("events"), Path("cancel"))
+    assert command[command.index("--opencc-config") + 1] == "s2twp"
+    assert command[command.index("--glossary") + 1] == str(glossary)
+
+    zh_hans_cmd = GuiConfig(
+        target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+        opencc_config="s2twp",
+    ).build_command(Path("a.mp4"), Path("events"), Path("cancel"))
+    assert "--opencc-config" not in zh_hans_cmd
+    assert "--glossary" not in zh_hans_cmd
+
+    sugoi_cmd = GuiConfig(
+        translator=TranslatorPreset.SUGOI,
+        target_language=TargetLanguage.ENGLISH,
+        glossary_path=glossary,
+    ).build_command(Path("a.mp4"), Path("events"), Path("cancel"))
+    assert "--glossary" not in sugoi_cmd
+
+    bad_issues = GuiConfig(
+        opencc_config="bad",
+        glossary_path=tmp_path / "missing.txt",
+    ).validate()
+    assert {issue.code for issue in bad_issues} == {"opencc_config_invalid", "glossary_missing"}
+
+
+def test_gui_config_resolves_relative_glossary_path_for_subprocess(tmp_path, monkeypatch):
+    glossary = tmp_path / "terms.txt"
+    glossary.write_text("契約->约定\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    config = GuiConfig(glossary_path=Path("terms.txt"))
+    assert config.validate() == []
+    command = config.build_command(Path("a.mp4"), Path("events"), Path("cancel"))
+    assert command[command.index("--glossary") + 1] == str(glossary.resolve())

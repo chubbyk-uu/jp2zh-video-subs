@@ -48,7 +48,12 @@ from PySide6.QtWidgets import (
 from app_version import APP_BUILD, APP_VERSION
 from portable_runtime import portable_config_path, rebase_portable_path
 from model_catalog import MODEL_SPEC_BY_KEY, ModelInstallState, required_model_keys
-from target_languages import DEFAULT_BATCH_SIZE_BY_TRANSLATOR, DEFAULT_WRAP_CHARS_BY_TARGET
+from target_languages import (
+    DEFAULT_BATCH_SIZE_BY_TRANSLATOR,
+    DEFAULT_OPENCC_CONFIG,
+    DEFAULT_WRAP_CHARS_BY_TARGET,
+    OPENCC_CONFIGS,
+)
 from .controller import PipelineController
 from .i18n import LanguageManager
 from .model_download import ModelDownloadDialog
@@ -222,9 +227,29 @@ class AdvancedSettingsDialog(QDialog):
         self.batch_spin.setRange(0, 64)
         self.context_label = QLabel()
         self.batch_label = QLabel()
+        self.opencc_combo = QComboBox()
+        for profile in OPENCC_CONFIGS:
+            self.opencc_combo.addItem("", profile)
+        self.opencc_label = QLabel()
+        self.glossary_edit = QLineEdit()
+        self.glossary_edit.setReadOnly(False)
+        self.glossary_browse = QPushButton()
+        self.glossary_clear = QPushButton()
+        self.glossary_browse.clicked.connect(self._choose_glossary)
+        self.glossary_clear.clicked.connect(self.glossary_edit.clear)
+        glossary_row = QWidget()
+        glossary_layout = QHBoxLayout(glossary_row)
+        glossary_layout.setContentsMargins(0, 0, 0, 0)
+        glossary_layout.addWidget(self.glossary_edit, 1)
+        glossary_layout.addWidget(self.glossary_browse)
+        glossary_layout.addWidget(self.glossary_clear)
+        self.glossary_label = QLabel()
         self.translation_note = QLabel()
+        self.translation_note.setWordWrap(True)
         translation_form.addRow(self.context_label, self.context_spin)
         translation_form.addRow(self.batch_label, self.batch_spin)
+        translation_form.addRow(self.opencc_label, self.opencc_combo)
+        translation_form.addRow(self.glossary_label, glossary_row)
         translation_form.addRow(self.translation_note)
         tabs.addTab(translation_tab, "")
 
@@ -292,6 +317,28 @@ class AdvancedSettingsDialog(QDialog):
         self.batch_spin.setToolTip(self.tr("Maximum number of consecutive subtitles translated together; this is not GPU parallelism."))
         self.context_label.setText(self.tr("Translation context"))
         self.batch_label.setText(self.tr("Translation batch size"))
+        self.opencc_label.setText(self.tr("Traditional Chinese profile"))
+        self.opencc_combo.setToolTip(self.tr("OpenCC conversion profile used only for Traditional Chinese output."))
+        opencc_labels = {
+            "s2t": self.tr("Generic Traditional (s2t)"),
+            "s2tw": self.tr("Taiwan standard (s2tw)"),
+            "s2twp": self.tr("Taiwan standard + phrases (s2twp)"),
+            "s2hk": self.tr("Hong Kong standard (s2hk)"),
+        }
+        current_opencc = self.opencc_combo.currentData()
+        for index in range(self.opencc_combo.count()):
+            profile = self.opencc_combo.itemData(index)
+            if profile in opencc_labels:
+                self.opencc_combo.setItemText(index, opencc_labels[profile])
+        if current_opencc is not None:
+            restored = self.opencc_combo.findData(current_opencc)
+            if restored >= 0:
+                self.opencc_combo.setCurrentIndex(restored)
+        self.glossary_label.setText(self.tr("Glossary file"))
+        self.glossary_edit.setPlaceholderText(self.tr("Optional: src->dst #note or JSON"))
+        self.glossary_edit.setToolTip(self.tr("Custom glossary merged over built-in Chinese terms (GalTransl/Sakura only)."))
+        self.glossary_browse.setText(self.tr("Browse…"))
+        self.glossary_clear.setText(self.tr("Clear"))
         self.translation_note.setText(self.tr("These settings affect translation context and grouping, not GPU parallelism."))
         self.tabs.setTabText(0, self.tr("Translation"))
         self.wrap_check.setText(self.tr("Wrap long subtitles"))
@@ -326,9 +373,27 @@ class AdvancedSettingsDialog(QDialog):
         self.context_spin.setEnabled(context_supported)
         self.batch_label.setEnabled(batch_supported)
         self.batch_spin.setEnabled(batch_supported)
+        self.glossary_label.setEnabled(context_supported)
+        self.glossary_edit.setEnabled(context_supported)
+        self.glossary_browse.setEnabled(context_supported)
+        self.glossary_clear.setEnabled(context_supported)
 
     def set_target_language(self, target_language: TargetLanguage) -> None:
         self.target_language = target_language
+        traditional = target_language == TargetLanguage.TRADITIONAL_CHINESE
+        self.opencc_label.setEnabled(traditional)
+        self.opencc_combo.setEnabled(traditional)
+
+    def _choose_glossary(self) -> None:
+        name, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tr("Select glossary file"),
+            self.glossary_edit.text(),
+            self.tr("Glossary files (*.txt *.tsv *.json);;All files (*)"),
+        )
+        if name:
+            self.glossary_edit.setText(name)
+            self.glossary_edit.setCursorPosition(0)
 
     @staticmethod
     def _ass_colour_parts(value: str) -> tuple[int, int, int, str]:
@@ -359,6 +424,10 @@ class AdvancedSettingsDialog(QDialog):
         self.batch_spin.setValue(
             DEFAULT_BATCH_SIZE_BY_TRANSLATOR["sugoi"] if english else defaults.translate_batch_size
         )
+        opencc_index = self.opencc_combo.findData(defaults.opencc_config)
+        if opencc_index >= 0:
+            self.opencc_combo.setCurrentIndex(opencc_index)
+        self.glossary_edit.clear()
         self.wrap_check.setChecked(defaults.display_wrap_max_chars > 0)
         self.wrap_spin.setValue(
             DEFAULT_WRAP_CHARS_BY_TARGET[TargetLanguage.ENGLISH]
@@ -379,6 +448,8 @@ class AdvancedSettingsDialog(QDialog):
     def snapshot(self) -> dict[str, object]:
         return {
             "context": self.context_spin.value(), "batch": self.batch_spin.value(),
+            "opencc_config": str(self.opencc_combo.currentData() or DEFAULT_OPENCC_CONFIG),
+            "glossary_path": self.glossary_edit.text(),
             "wrap_enabled": self.wrap_check.isChecked(), "wrap": self.wrap_spin.value(),
             "font": self.font_combo.currentFont().family(),
             "ja_font": self.ja_font_combo.currentFont().family(), "zh_size": self.zh_size_spin.value(),
@@ -389,6 +460,10 @@ class AdvancedSettingsDialog(QDialog):
     def restore_snapshot(self, values: dict[str, object]) -> None:
         self.context_spin.setValue(int(values["context"]))
         self.batch_spin.setValue(int(values["batch"]))
+        opencc_index = self.opencc_combo.findData(str(values.get("opencc_config", DEFAULT_OPENCC_CONFIG)))
+        if opencc_index >= 0:
+            self.opencc_combo.setCurrentIndex(opencc_index)
+        self.glossary_edit.setText(str(values.get("glossary_path", "")))
         self.wrap_check.setChecked(bool(values["wrap_enabled"]))
         self.wrap_spin.setValue(int(values["wrap"]))
         self.font_combo.setCurrentFont(QFont(str(values["font"])))
@@ -425,6 +500,7 @@ class MainWindow(QMainWindow):
             self.language_manager.start()
         self._close_when_finished = False
         self._device_probe = QProcess(self)
+        self._device_probe_refresh_pending = False
         self._last_device_data: dict[str, object] | None = None
         self._device_probe_state = "idle"
         self._log_splitter_initialised = False
@@ -485,9 +561,17 @@ class MainWindow(QMainWindow):
         queue_buttons = QHBoxLayout()
         self.add_files_button = QPushButton()
         self.add_folder_button = QPushButton()
+        self.retry_button = QPushButton()
+        self.retry_button.setEnabled(False)
         self.remove_button = QPushButton()
         self.clear_button = QPushButton()
-        for button in (self.add_files_button, self.add_folder_button, self.remove_button, self.clear_button):
+        for button in (
+            self.add_files_button,
+            self.add_folder_button,
+            self.retry_button,
+            self.remove_button,
+            self.clear_button,
+        ):
             queue_buttons.addWidget(button)
         queue_buttons.addStretch()
         input_layout.addLayout(queue_buttons)
@@ -594,6 +678,8 @@ class MainWindow(QMainWindow):
         self.advanced_dialog = AdvancedSettingsDialog(self)
         self.context_spin = self.advanced_dialog.context_spin
         self.batch_spin = self.advanced_dialog.batch_spin
+        self.opencc_combo = self.advanced_dialog.opencc_combo
+        self.glossary_edit = self.advanced_dialog.glossary_edit
         self.wrap_spin = self.advanced_dialog.wrap_spin
         self.font_combo = self.advanced_dialog.font_combo
         self.ja_font_combo = self.advanced_dialog.ja_font_combo
@@ -770,6 +856,8 @@ class MainWindow(QMainWindow):
         ])
         self.add_files_button.setText(self.tr("Add videos"))
         self.add_folder_button.setText(self.tr("Add folder"))
+        self.retry_button.setText(self.tr("Retry failed"))
+        self.retry_button.setToolTip(self.tr("Reset selected failed or cancelled tasks (or all of them) back to Waiting."))
         self.remove_button.setText(self.tr("Remove selected"))
         self.clear_button.setText(self.tr("Clear"))
         self.settings_group.setTitle(self.tr("Models and common settings"))
@@ -860,6 +948,7 @@ class MainWindow(QMainWindow):
         self.user_guide_action.setText(self.tr("User guide"))
         self.about_action.setText(self.tr("About"))
         self.advanced_dialog.retranslate_ui()
+        self.advanced_dialog.set_target_language(self._active_target)
         self.advanced_dialog.set_translator(str(self.translator_combo.currentData()))
         self._align_settings_form_columns()
         self._update_model_status()
@@ -871,6 +960,7 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.add_files_button.clicked.connect(self._choose_files)
         self.add_folder_button.clicked.connect(self._choose_folder)
+        self.retry_button.clicked.connect(self._retry_failed)
         self.remove_button.clicked.connect(self._remove_selected)
         self.clear_button.clicked.connect(self._clear_tasks)
         self.output_browse.clicked.connect(lambda: self._choose_directory(self.output_edit))
@@ -1101,6 +1191,7 @@ class MainWindow(QMainWindow):
         self.task_table.setItem(row, 1, status_item)
         self.task_table.setItem(row, 2, QTableWidgetItem(f"{task.progress_percent}%"))
         self.task_table.setItem(row, 3, QTableWidgetItem(""))
+        self._update_retry_button()
 
     def _update_task_row(self, task: GuiTask) -> None:
         row = self._rows_by_id.get(task.task_id)
@@ -1120,6 +1211,7 @@ class MainWindow(QMainWindow):
             self.current_label.setText(self.tr("{video} — {status}").format(video=task.video.name, status=task_text))
         elif task.status == TaskStatus.FAILED:
             self.log_toggle.setChecked(True)
+        self._update_retry_button()
 
     def _choose_files(self) -> None:
         names, _ = QFileDialog.getOpenFileNames(self, self.tr("Select videos"), "", self.tr("Video files (*.mp4 *.mkv *.mov *.avi *.wmv *.flv *.webm *.m4v *.ts)"))
@@ -1158,6 +1250,10 @@ class MainWindow(QMainWindow):
             self.device_status_label.setToolTip(self._device_probe.errorString())
 
     def _device_probe_finished(self, exit_code: int, _status: QProcess.ExitStatus) -> None:
+        if self._device_probe_refresh_pending:
+            self._device_probe_refresh_pending = False
+            self._start_device_probe()
+            return
         self.refresh_device_button.setText(self.tr("Refresh"))
         if exit_code != 0:
             self._device_probe_state = "failed"
@@ -1203,6 +1299,35 @@ class MainWindow(QMainWindow):
             self.device_status_label.setStyleSheet(f"color: {colour};")
             self.device_status_label.setToolTip(format_device_tooltip(self._last_device_data))
 
+    def _update_retry_button(self) -> None:
+        has_retryable = any(
+            task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED)
+            for task in self.tasks
+        )
+        self.retry_button.setEnabled(not self.controller.is_running and has_retryable)
+
+    def _retry_failed(self) -> int:
+        if self.controller.is_running:
+            return 0
+        retryable = (TaskStatus.FAILED, TaskStatus.CANCELLED)
+        selected_rows = sorted({index.row() for index in self.task_table.selectedIndexes()})
+        selected_targets = [
+            self.tasks[row]
+            for row in selected_rows
+            if 0 <= row < len(self.tasks) and self.tasks[row].status in retryable
+        ]
+        targets = selected_targets or [task for task in self.tasks if task.status in retryable]
+        if not targets:
+            return 0
+        for task in targets:
+            task.reset_for_retry()
+            self._update_task_row(task)
+        if self.tasks:
+            total = sum(task.progress_percent for task in self.tasks)
+            self.overall_progress.setValue(round(total / len(self.tasks)))
+        self._update_retry_button()
+        return len(targets)
+
     def _remove_selected(self) -> None:
         if self.controller.is_running:
             return
@@ -1212,6 +1337,7 @@ class MainWindow(QMainWindow):
             self.task_table.removeRow(row)
             self._rows_by_id.pop(task.task_id, None)
         self._rebuild_row_map()
+        self._update_retry_button()
 
     def _clear_tasks(self) -> None:
         if self.controller.is_running:
@@ -1220,6 +1346,7 @@ class MainWindow(QMainWindow):
         self._rows_by_id.clear()
         self.task_table.setRowCount(0)
         self.overall_progress.setValue(0)
+        self._update_retry_button()
 
     def _rebuild_row_map(self) -> None:
         self._rows_by_id = {task.task_id: row for row, task in enumerate(self.tasks)}
@@ -1250,6 +1377,12 @@ class MainWindow(QMainWindow):
             bilingual_male_colour=self.male_colour_edit.text().strip(),
             bilingual_female_colour=self.female_colour_edit.text().strip(),
             colour_by_speaker=self.speaker_check.isChecked(),
+            opencc_config=str(self.opencc_combo.currentData() or DEFAULT_OPENCC_CONFIG),
+            glossary_path=(
+                Path(self.glossary_edit.text().strip()).expanduser().resolve()
+                if self.glossary_edit.text().strip()
+                else None
+            ),
         )
 
     def _start(self) -> None:
@@ -1271,6 +1404,8 @@ class MainWindow(QMainWindow):
                 "subtitle_size_positive": self.tr("Subtitle font sizes must be greater than 0."),
                 "subtitle_font_required": self.tr("Subtitle font cannot be empty."),
                 "translator_target_incompatible": self.tr("The selected translation model does not support this subtitle language."),
+                "opencc_config_invalid": self.tr("The selected Traditional Chinese OpenCC profile is not supported."),
+                "glossary_missing": self.tr("The selected glossary file could not be found."),
             }
             colour_names = {
                 "zh": self.tr("Chinese colour"), "ja": self.tr("Japanese colour"),
@@ -1318,9 +1453,27 @@ class MainWindow(QMainWindow):
             current_model_keys=keys,
             settings=self.settings,
         )
-        dialog.models_changed.connect(self._update_model_status)
+        whisperseg = MODEL_SPEC_BY_KEY["whisperseg"].required_paths(PROJECT_ROOT)[0]
+        whisperseg_installed = whisperseg.is_file()
+
+        def refresh_probe() -> None:
+            if self._device_probe.state() == QProcess.ProcessState.NotRunning:
+                self._start_device_probe()
+            else:
+                self._device_probe_refresh_pending = True
+
+        def refresh_models() -> None:
+            nonlocal whisperseg_installed
+            self._update_model_status()
+            installed = whisperseg.is_file()
+            removed = whisperseg_installed and not installed
+            whisperseg_installed = installed
+            if removed and self._device_probe_state != "disabled":
+                refresh_probe()
+
+        dialog.models_changed.connect(refresh_models)
         if self.probe_on_startup_action.isChecked():
-            dialog.controller.finished.connect(lambda success, _cancelled: self._start_device_probe() if success else None)
+            dialog.controller.finished.connect(lambda success, _cancelled: refresh_probe() if success else None)
         dialog.exec()
         self._update_model_status()
 
@@ -1411,6 +1564,7 @@ class MainWindow(QMainWindow):
             self.settings_group, self.common_group,
         ):
             widget.setEnabled(not running)
+        self._update_retry_button()
         self.reset_settings_action.setEnabled(not running)
 
     def _restore_settings(self) -> None:
@@ -1495,6 +1649,18 @@ class MainWindow(QMainWindow):
         self._set_asr_batch_value(self.settings.value("asr_batch", defaults.asr_batch_size, int))
         self.context_spin.setValue(self.settings.value("context", defaults.context_size, int))
         self.batch_spin.setValue(self.settings.value("batch", defaults.translate_batch_size, int))
+        opencc_value = self.settings.value("opencc_config", defaults.opencc_config, str)
+        self._set_combo_value(
+            self.opencc_combo,
+            opencc_value if opencc_value in OPENCC_CONFIGS else defaults.opencc_config,
+        )
+        glossary_value = self.settings.value("glossary_path", "", str)
+        if glossary_value and portable_config_path() is not None:
+            previous_root = self.settings.value("portable_root", "", str)
+            if previous_root:
+                glossary_value = str(rebase_portable_path(glossary_value, previous_root, defaults.output_dir.parent))
+        self.glossary_edit.setText(glossary_value)
+        self.glossary_edit.setCursorPosition(0)
         wrap_value = self.settings.value("wrap", defaults.display_wrap_max_chars, int)
         self.advanced_dialog.wrap_check.setChecked(wrap_value > 0)
         self.wrap_spin.setValue(wrap_value or defaults.display_wrap_max_chars)
@@ -1558,6 +1724,8 @@ class MainWindow(QMainWindow):
             "speaker": config.colour_by_speaker, "context": config.context_size,
             "asr_batch": config.asr_batch_size,
             "batch": config.translate_batch_size, "wrap": config.display_wrap_max_chars,
+            "opencc_config": config.opencc_config,
+            "glossary_path": str(config.glossary_path) if config.glossary_path is not None else "",
             "font": config.bilingual_font, "ja_font": config.bilingual_ja_font,
             "zh_size": config.bilingual_zh_font_size,
             "ja_size": config.bilingual_ja_font_size,
@@ -1597,6 +1765,7 @@ class MainWindow(QMainWindow):
             self.controller.cancel()
             event.ignore()
             return
+        self._device_probe_refresh_pending = False
         if self._device_probe.state() != QProcess.ProcessState.NotRunning:
             self._device_probe.kill()
             self._device_probe.waitForFinished(1000)

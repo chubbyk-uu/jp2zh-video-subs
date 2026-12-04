@@ -39,6 +39,8 @@ DEFAULT_WRAP_CHARS_BY_TARGET = {
     TargetLanguage.TRADITIONAL_CHINESE: 20,
     TargetLanguage.ENGLISH: 60,
 }
+OPENCC_CONFIGS = ("s2t", "s2tw", "s2twp", "s2hk")
+DEFAULT_OPENCC_CONFIG = "s2t"
 
 
 @dataclass(frozen=True)

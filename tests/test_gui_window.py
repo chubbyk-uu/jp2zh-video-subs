@@ -645,3 +645,114 @@ def test_empty_output_folder_blocks_start_and_wrap_zero_disables_spin(tmp_path, 
         assert warnings == ["请选择输出目录和工作目录。"]
     finally:
         window.close()
+
+
+def test_removing_whisperseg_refreshes_device_status(tmp_path, monkeypatch):
+    from PySide6.QtCore import QObject, Signal
+
+    class ModelManager(QObject):
+        models_changed = Signal()
+
+        def exec(self):
+            model_path.unlink()
+            self.models_changed.emit()
+
+    application()
+    spec = window_module.MODEL_SPEC_BY_KEY["whisperseg"]
+    model_path = spec.required_paths(tmp_path)[0]
+    model_path.parent.mkdir(parents=True)
+    model_path.touch()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    window = MainWindow(settings=settings)
+    probes = []
+    monkeypatch.setattr(window_module, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(window_module, "ModelDownloadDialog", lambda *args, **kwargs: ModelManager())
+    monkeypatch.setattr(window, "_start_device_probe", lambda: probes.append(True))
+    try:
+        window._device_probe_state = "ready"
+        window._open_model_manager()
+        assert probes == [True]
+    finally:
+        window.close()
+
+
+def test_retry_failed_resets_selected_or_all_failed_and_cancelled_tasks(tmp_path):
+    from jp2zh_gui.models import TaskStatus
+
+    application()
+    settings = window_settings(tmp_path)
+    window = MainWindow(settings=settings)
+    try:
+        assert not window.retry_button.isEnabled()
+        v1 = tmp_path / "a.mp4"
+        v2 = tmp_path / "b.mp4"
+        v3 = tmp_path / "c.mp4"
+        for p in (v1, v2, v3):
+            p.touch()
+        window.add_paths([v1, v2, v3])
+        window.tasks[0].status = TaskStatus.FAILED
+        window.tasks[0].error = "oom"
+        window.tasks[1].status = TaskStatus.CANCELLED
+        window.tasks[2].status = TaskStatus.COMPLETED
+        for task in window.tasks:
+            window._update_task_row(task)
+        assert window.retry_button.isEnabled()
+
+        # Selecting only row 0 resets only that failed task.
+        window.task_table.selectRow(0)
+        window._retry_failed()
+        assert window.tasks[0].status == TaskStatus.WAITING
+        assert window.tasks[0].error == ""
+        assert window.tasks[1].status == TaskStatus.CANCELLED
+        assert window.tasks[2].status == TaskStatus.COMPLETED
+        assert window.retry_button.isEnabled()
+
+        # With no retryable row selected (row 2 is COMPLETED), resets all remaining retryable tasks.
+        window.task_table.selectRow(2)
+        window._retry_failed()
+        assert window.tasks[1].status == TaskStatus.WAITING
+        assert window.tasks[2].status == TaskStatus.COMPLETED
+        assert not window.retry_button.isEnabled()
+    finally:
+        window.close()
+
+
+def test_advanced_dialog_opencc_and_glossary_controls_and_persistence(tmp_path):
+    application()
+    glossary = tmp_path / "terms.txt"
+    glossary.write_text("契約->约定\n", encoding="utf-8")
+    settings = window_settings(tmp_path)
+    window = MainWindow(settings=settings)
+    try:
+        # Default zh-Hans disables OpenCC profile selector, keeps glossary enabled.
+        assert not window.advanced_dialog.opencc_combo.isEnabled()
+        assert window.advanced_dialog.glossary_edit.isEnabled()
+
+        # Switching to zh-Hant enables OpenCC profile selector.
+        hant_idx = window.target_language_combo.findData(TargetLanguage.TRADITIONAL_CHINESE.value)
+        window.target_language_combo.setCurrentIndex(hant_idx)
+        assert window.advanced_dialog.opencc_combo.isEnabled()
+
+        s2twp_idx = window.advanced_dialog.opencc_combo.findData("s2twp")
+        window.advanced_dialog.opencc_combo.setCurrentIndex(s2twp_idx)
+        window.advanced_dialog.glossary_edit.setText(str(glossary))
+        cfg = window._config_from_ui()
+        assert cfg.opencc_config == "s2twp"
+        assert cfg.glossary_path == glossary
+        window._save_settings()
+
+        # Switching to English (Sugoi) disables both OpenCC and glossary.
+        en_idx = window.target_language_combo.findData(TargetLanguage.ENGLISH.value)
+        window.target_language_combo.setCurrentIndex(en_idx)
+        assert not window.advanced_dialog.opencc_combo.isEnabled()
+        assert not window.advanced_dialog.glossary_edit.isEnabled()
+    finally:
+        window.close()
+
+    reloaded = MainWindow(settings=settings)
+    try:
+        assert reloaded.advanced_dialog.opencc_combo.currentData() == "s2twp"
+        assert reloaded.advanced_dialog.glossary_edit.text() == str(glossary)
+    finally:
+        reloaded.close()

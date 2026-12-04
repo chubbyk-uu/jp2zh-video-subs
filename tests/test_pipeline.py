@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from atomic_io import atomic_text_writer
+from pipeline_configs import DEFAULT_WHISPERSEG_MODEL
 from pipeline_runtime import CancellationToken, EventWriter, PipelineCancelled
 from video_to_zh_srt import (
     JobLog,
@@ -1156,7 +1157,7 @@ def test_build_quality_command_asr_anime_prefers_metadata_and_configures_whisper
     )
 
     assert cmd[cmd.index("--vad-backend") + 1] == "auto"
-    assert cmd[cmd.index("--whisperseg-model") + 1] == "models/whisperseg/model.onnx"
+    assert cmd[cmd.index("--whisperseg-model") + 1] == DEFAULT_WHISPERSEG_MODEL
     assert cmd[cmd.index("--whisperseg-hard-max-speech") + 1] == "8.0"
     assert cmd[cmd.index("--whisperseg-soft-split-lookback") + 1] == "1.0"
 
@@ -1238,3 +1239,191 @@ def test_build_qwen_command_asr_anime_can_disable_semantic_scene(tmp_path):
 
     assert cmd[cmd.index("--text-backend") + 1] == "anime"
     assert cmd[cmd.index("--scene-backend") + 1] == "none"
+
+
+def test_build_translate_command_forwards_glossary_and_no_glossary(tmp_path):
+    import argparse
+
+    from video_to_zh_srt import build_translate_command
+
+    glossary = tmp_path / "terms.txt"
+    glossary.write_text("契約->约定\n", encoding="utf-8")
+    ns = argparse.Namespace(
+        translator="galtransl",
+        target_language="zh-Hans",
+        galtransl_model=None,
+        sakura_model=None,
+        sugoi_model=None,
+        n_gpu_layers=-1,
+        n_ctx=None,
+        context_size=None,
+        translate_batch_size=None,
+        translate_threads=None,
+        lead_out_seconds=0.35,
+        min_display_seconds=1.1,
+        display_wrap_max_chars=None,
+        glossary=glossary,
+        no_glossary=True,
+    )
+    cmd = build_translate_command(ns, tmp_path / "in.ja.srt", tmp_path / "out.zh-s.srt")
+    assert cmd[cmd.index("--glossary") + 1] == str(glossary)
+    assert "--no-glossary" in cmd
+
+
+def test_validate_runtime_args_rejects_glossary_for_sugoi_and_invalid_opencc(tmp_path):
+    import argparse
+
+    from video_to_zh_srt import validate_runtime_args
+
+    ns_sugoi = argparse.Namespace(
+        asr="anime",
+        translator="sugoi",
+        target_language="en",
+        glossary=tmp_path / "terms.txt",
+        opencc_config="s2t",
+    )
+    with pytest.raises(SystemExit, match="--glossary is not supported"):
+        validate_runtime_args(ns_sugoi)
+
+    ns_opencc = argparse.Namespace(
+        asr="anime",
+        translator="galtransl",
+        target_language="zh-Hant",
+        glossary=None,
+        opencc_config="invalid_profile",
+    )
+    with pytest.raises(SystemExit, match="--opencc-config must be one of"):
+        validate_runtime_args(ns_opencc)
+
+
+def test_validate_job_paths_allows_shared_glossary_but_blocks_overwrite(tmp_path):
+    import argparse
+
+    glossary = tmp_path / "glossary.txt"
+    glossary.write_text("契約->约定\n", encoding="utf-8")
+    v1 = tmp_path / "a.mp4"
+    v2 = tmp_path / "b.mp4"
+    j1 = VideoJob(1, v1, tmp_path / "a.zh-s.srt", tmp_path / "w1", tmp_path / "w1/a.wav")
+    j2 = VideoJob(2, v2, tmp_path / "b.zh-s.srt", tmp_path / "w2", tmp_path / "w2/b.wav")
+    args = argparse.Namespace(bilingual=False, no_copy_to_video_dir=True, glossary=glossary)
+    validate_job_paths([j1, j2], args)
+
+    # Output colliding with the glossary path must be rejected.
+    bad_args = argparse.Namespace(bilingual=False, no_copy_to_video_dir=True, glossary=tmp_path / "a.zh-s.srt")
+    with pytest.raises(SystemExit, match="collision"):
+        validate_job_paths([j1], bad_args, explicit_output=True)
+
+
+def test_translation_provenance_invalidates_on_glossary_or_opencc_change(tmp_path):
+    import argparse
+
+    ja = tmp_path / "sample.ja.srt"
+    out = tmp_path / "sample.zh-t.srt"
+    glossary = tmp_path / "glossary.txt"
+    ja.write_text("1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n", encoding="utf-8")
+    out.write_text("1\n00:00:01,000 --> 00:00:02,000\n你好\n", encoding="utf-8")
+    glossary.write_text("契約->约定\n", encoding="utf-8")
+
+    args = argparse.Namespace(
+        translator="galtransl",
+        target_language="zh-Hant",
+        opencc_config="s2twp",
+        glossary=glossary,
+        no_glossary=False,
+        galtransl_model=None,
+        sakura_model=None,
+        sugoi_model=None,
+        n_ctx=None,
+        context_size=None,
+        translate_batch_size=None,
+        lead_out_seconds=0.35,
+        min_display_seconds=1.1,
+        display_wrap_max_chars=None,
+    )
+    manifest = out.with_suffix(out.suffix + ".manifest.json")
+    write_translation_provenance(manifest, args, ja, out)
+    assert translation_provenance_matches(manifest, args, ja, out)
+
+    args_s2hk = argparse.Namespace(**vars(args))
+    args_s2hk.opencc_config = "s2hk"
+    assert not translation_provenance_matches(manifest, args_s2hk, ja, out)
+
+    glossary.write_text("契約->协议\n", encoding="utf-8")
+    assert not translation_provenance_matches(manifest, args, ja, out)
+
+
+def test_glossary_edit_during_translation_does_not_poison_resume_provenance(tmp_path):
+    import argparse
+
+    from video_to_zh_srt import snapshot_glossary_file
+
+    ja = tmp_path / "sample.ja.srt"
+    out = tmp_path / "sample.zh-s.srt"
+    manifest = out.with_suffix(out.suffix + ".manifest.json")
+    glossary = tmp_path / "glossary.txt"
+    ja.write_text("1\n00:00:01,000 --> 00:00:02,000\n契約を結ぶ。\n", encoding="utf-8")
+    out.write_text("1\n00:00:01,000 --> 00:00:02,000\n缔结约定。\n", encoding="utf-8")
+    glossary.write_text("契約->约定\n", encoding="utf-8")
+
+    args = argparse.Namespace(
+        translator="galtransl",
+        target_language="zh-Hans",
+        opencc_config="s2t",
+        glossary=glossary,
+        no_glossary=False,
+        galtransl_model=None,
+        sakura_model=None,
+        sugoi_model=None,
+        n_ctx=None,
+        context_size=None,
+        translate_batch_size=None,
+        lead_out_seconds=0.35,
+        min_display_seconds=1.1,
+        display_wrap_max_chars=None,
+    )
+
+    with snapshot_glossary_file(glossary, tmp_path) as (snapshot, identity):
+        assert snapshot.read_text(encoding="utf-8") == "契約->约定\n"
+
+        # User edits the glossary while translation is still running.
+        glossary.write_text("契約->合同\n", encoding="utf-8")
+        assert snapshot.read_text(encoding="utf-8") == "契約->约定\n"
+
+    assert not snapshot.exists()
+    # Manifest written after translation finishes must record the pre-edit snapshot identity.
+    write_translation_provenance(manifest, args, ja, out, glossary_identity=identity)
+    assert not translation_provenance_matches(manifest, args, ja, out)
+
+
+def test_translation_failure_preserves_glossary_matching_previous_snapshot_name(tmp_path, monkeypatch):
+    import argparse
+    import video_to_zh_srt as pipeline
+
+    glossary = tmp_path / "sample.glossary.snapshot.json"
+    content = '[{"src":"契約","dst":"合同"}]\n'
+    glossary.write_text(content, encoding="utf-8")
+    snapshots = []
+
+    def fail(_stage, command, *_args, **_kwargs):
+        snapshot = Path(command[command.index("--glossary") + 1])
+        snapshots.append(snapshot)
+        assert snapshot.suffix == ".json"
+        assert snapshot.read_text(encoding="utf-8") == content
+        raise RuntimeError("translation failed")
+
+    monkeypatch.setattr(pipeline, "build_qwen_command", lambda *_: ["asr"])
+    monkeypatch.setattr(pipeline, "asr_provenance_matches", lambda *_: True)
+    monkeypatch.setattr(pipeline, "run_stage_command", fail)
+    args = argparse.Namespace(resume=True, translator="galtransl", glossary=glossary, context_size=None,
+                              translate_batch_size=None, lead_out_seconds=0.5, min_display_seconds=1.5)
+    log = JobLog(tmp_path / "pipeline.log")
+    try:
+        with pytest.raises(RuntimeError, match="translation failed"):
+            pipeline.process_video_stages(
+                args, tmp_path / "sample.mp4", tmp_path / "out.srt", tmp_path, tmp_path / "sample.wav", log,
+            )
+    finally:
+        log.close()
+
+    assert glossary.read_text(encoding="utf-8") == content
+    assert len(snapshots) == 1 and not snapshots[0].parent.exists()

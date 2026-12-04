@@ -4,11 +4,10 @@ import argparse
 import os
 import platform
 import re
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from atomic_io import atomic_write_text
+from atomic_io import atomic_copy_file, atomic_write_text
 import make_bilingual_ass
 from make_bilingual_ass import (
     DEFAULT_FONT,
@@ -197,7 +196,7 @@ def process_video(
     )
     build_ass(paths, options)
     if copy_to_video_dir:
-        shutil.copy2(paths.retimed_ass, paths.video_ass)
+        atomic_copy_file(paths.retimed_ass, paths.video_ass)
     print(f"[OK] {paths.video.name}")
     print(f"  wrote {paths.retimed_zh_srt}")
     print(f"  wrote {paths.retimed_ass}")

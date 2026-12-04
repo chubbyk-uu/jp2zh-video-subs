@@ -30,6 +30,7 @@ from translation_common import (
     normalize_source,
     parse_srt,
     relevant_terms,
+    resolve_glossary,
     review_chinese_translation,
     write_translation_review,
     write_entry,
@@ -282,6 +283,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flash-attn", action="store_true", help="Enable llama.cpp flash attention")
     parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--terms-report", type=Path)
+    parser.add_argument("--glossary", type=Path, help="Custom glossary file (src->dst #note or JSON)")
     parser.add_argument("--no-glossary", action="store_true")
     parser.add_argument("--no-terms-report", action="store_true")
     add_dataclass_arguments(parser, GalTranslTranslateConfig)
@@ -293,6 +295,10 @@ def main() -> None:
     raise_for_config_issues(
         validate_translation_config(config_from_namespace(args, GalTranslTranslateConfig))
     )
+    try:
+        glossary = resolve_glossary(args.glossary, no_glossary=args.no_glossary)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Invalid glossary: {exc}") from exc
     if not args.model_path.exists():
         raise SystemExit(f"Missing GalTransl model: {args.model_path}")
 
@@ -300,7 +306,6 @@ def main() -> None:
     if args.limit:
         entries = entries[: args.limit]
 
-    glossary = () if args.no_glossary else DEFAULT_GLOSSARY
     terms_report_path = args.terms_report if args.terms_report else args.output.with_suffix(".terms.txt")
 
     llm = Llama(

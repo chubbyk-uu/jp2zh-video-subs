@@ -31,7 +31,9 @@ from portable_runtime import project_root, scripts_dir
 from target_languages import (
     DEFAULT_BATCH_SIZE_BY_TRANSLATOR,
     DEFAULT_CONTEXT_SIZE,
+    DEFAULT_OPENCC_CONFIG,
     DEFAULT_WRAP_CHARS_BY_TARGET,
+    OPENCC_CONFIGS,
     TargetLanguage,
     translator_supports_target,
 )
@@ -108,6 +110,13 @@ class GuiConfig:
     bilingual_male_colour: str = "&H00FFBF00"
     bilingual_female_colour: str = "&H00B478FF"
     colour_by_speaker: bool = False
+    opencc_config: str = DEFAULT_OPENCC_CONFIG
+    glossary_path: Path | None = None
+
+    def resolved_glossary_path(self) -> Path | None:
+        if self.glossary_path is None:
+            return None
+        return self.glossary_path.expanduser().resolve()
 
     def validate_queue_paths(self, tasks: Iterable[GuiTask]) -> None:
         """Check the entire queue before separate CLI invocations can overwrite each other."""
@@ -127,6 +136,7 @@ class GuiConfig:
                 translator=self.translator.value,
                 quality_report=self.quality_report,
                 work_dir=self.work_dir,
+                glossary=self.resolved_glossary_path() if self.translator != TranslatorPreset.SUGOI else None,
             ))
         except SystemExit as exc:
             raise ValueError(str(exc)) from exc
@@ -153,6 +163,15 @@ class GuiConfig:
             errors.append(ValidationIssue("translate_batch_nonnegative"))
         if self.display_wrap_max_chars < 0:
             errors.append(ValidationIssue("wrap_nonnegative"))
+        if self.opencc_config not in OPENCC_CONFIGS:
+            errors.append(ValidationIssue("opencc_config_invalid"))
+        glossary = self.resolved_glossary_path()
+        if (
+            glossary is not None
+            and self.translator != TranslatorPreset.SUGOI
+            and not glossary.is_file()
+        ):
+            errors.append(ValidationIssue("glossary_missing"))
         bilingual_issues = validate_bilingual_config(
             BilingualAssConfig(
                 font=self.bilingual_font,
@@ -223,6 +242,11 @@ class GuiConfig:
         ]
         if self.translator != TranslatorPreset.SUGOI:
             command.extend(("--context-size", str(self.context_size)))
+            glossary = self.resolved_glossary_path()
+            if glossary is not None:
+                command.extend(("--glossary", str(glossary)))
+        if self.target_language == TargetLanguage.TRADITIONAL_CHINESE:
+            command.extend(("--opencc-config", self.opencc_config))
         if self.recursive:
             command.append("--recursive")
         if not self.bilingual:

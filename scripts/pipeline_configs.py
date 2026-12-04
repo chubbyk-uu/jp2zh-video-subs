@@ -10,10 +10,17 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from cli_config import arg_field
+from portable_runtime import project_root
 from target_languages import DEFAULT_BATCH_SIZE_BY_TRANSLATOR, DEFAULT_CONTEXT_SIZE
+
+
+MODEL_ROOT = project_root(Path(__file__)) / "models"
+DEFAULT_ANIME_MODEL = str(MODEL_ROOT / "anime-whisper")
+DEFAULT_WHISPERSEG_MODEL = str(MODEL_ROOT / "whisperseg" / "model.onnx")
 
 
 @dataclass
@@ -98,7 +105,7 @@ class QwenAsrConfig(BaseAsrConfig):
     phrase_max_chars: int = arg_field(80, help="Max content chars per cue (WJ REGROUP_JAV sl=80)")
     phrase_max_internal_gap: float = arg_field(1.5, help="Split/merge cue boundary gap (WJ sg/mg=1.5)")
     text_backend: str = arg_field("qwen", choices=("qwen", "anime"), help="ASR text source")
-    text_model: str = arg_field("models/anime-whisper", help="anime-whisper model path (ignored by qwen)")
+    text_model: str = arg_field(DEFAULT_ANIME_MODEL, help="anime-whisper model path (ignored by qwen)")
     timestamp_mode: str = arg_field(
         "aligner_fallback", choices=("aligner_fallback", "aligner_only", "vad_only"),
         help="qwen timing mode; aligner_fallback enables WJ-style VAD fallback recovery",
@@ -122,7 +129,7 @@ class QwenAsrConfig(BaseAsrConfig):
     # scene input window; Qwen always receives exact owned frame bounds.
     # Step-down stays off too.
     vad_backend: str = arg_field("whisperseg", choices=("whisperseg",), help="qwen speech segmentation backend")
-    whisperseg_model: str = arg_field("models/whisperseg/model.onnx", help="WhisperSeg ONNX path")
+    whisperseg_model: str = arg_field(DEFAULT_WHISPERSEG_MODEL, help="WhisperSeg ONNX path")
     whisperseg_max_speech: float = arg_field(5.0, help="WhisperSeg soft speech split target (s)")
     whisperseg_hard_max_speech: float = arg_field(8.0, help="WhisperSeg hard speech split cap (s; <= soft restores legacy cut)")
     whisperseg_soft_split_lookback: float = arg_field(1.0, help="WhisperSeg valley-search lookback before soft target (s)")
@@ -164,7 +171,7 @@ class AnimeAsrConfig(BaseAsrConfig):
     # frame-native splitter as a comparison/fallback timing mode.
     phrase_max_chars: int = arg_field(80, help="Anime forced-align cue safety cap (VAD-only uses its own 50/80 splitter)")
     text_backend: str = arg_field("anime", choices=("qwen", "anime"), help="ASR text source")
-    text_model: str = arg_field("models/anime-whisper", help="anime-whisper model path")
+    text_model: str = arg_field(DEFAULT_ANIME_MODEL, help="anime-whisper model path")
     timestamp_mode: str = arg_field(
         "aligner_fallback", choices=("aligner_fallback", "aligner_only", "vad_only"),
         help="anime timing mode: forced aligner with VAD fallback (default), raw aligner diagnostic, or VAD-only comparison",
@@ -175,7 +182,7 @@ class AnimeAsrConfig(BaseAsrConfig):
     no_repeat_ngram_size: int = arg_field(0, help="anime-whisper n-gram repeat guard (0 = model-card default)")
 
     vad_backend: str = arg_field("whisperseg", choices=("whisperseg",), help="anime speech segmentation backend")
-    whisperseg_model: str = arg_field("models/whisperseg/model.onnx", help="WhisperSeg ONNX path")
+    whisperseg_model: str = arg_field(DEFAULT_WHISPERSEG_MODEL, help="WhisperSeg ONNX path")
     whisperseg_max_speech: float = arg_field(5.0, help="WhisperSeg soft speech split target (s)")
     whisperseg_hard_max_speech: float = arg_field(8.0, help="WhisperSeg hard speech split cap (s; <= soft restores legacy cut)")
     whisperseg_soft_split_lookback: float = arg_field(1.0, help="WhisperSeg valley-search lookback before soft target (s)")
@@ -258,7 +265,7 @@ class QualityReportConfig:
     vad_threshold: float = arg_field(0.05, help="VAD speech probability threshold")
     vad_min_silence_ms: int = arg_field(500, help="VAD min silence to split")
     vad_speech_pad_ms: int = arg_field(400, help="VAD speech padding")
-    whisperseg_model: str = arg_field("models/whisperseg/model.onnx", help="WhisperSeg ONNX path")
+    whisperseg_model: str = arg_field(DEFAULT_WHISPERSEG_MODEL, help="WhisperSeg ONNX path")
     whisperseg_max_speech: float = arg_field(5.0, help="WhisperSeg soft speech split target (s)")
     whisperseg_hard_max_speech: float = arg_field(8.0, help="WhisperSeg hard speech split cap (s; <= soft restores legacy cut)")
     whisperseg_soft_split_lookback: float = arg_field(1.0, help="WhisperSeg valley-search lookback before soft target (s)")

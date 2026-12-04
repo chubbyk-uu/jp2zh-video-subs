@@ -179,3 +179,10 @@ def test_split_clip_with_overlap_keeps_context_between_long_clips():
         (40.0, 85.0),
         (80.0, 100.0),
     ]
+
+
+def test_overlapping_same_start_group_keeps_order_and_trims_each_entry():
+    entries = [SubtitleEntry(0, 5, "first"), SubtitleEntry(0, 2, "second"), SubtitleEntry(1, 3, "next")]
+    assert [(e.text, e.end) for e in resolve_overlaps(entries)] == [
+        ("first", 1), ("second", 1), ("next", 3),
+    ]

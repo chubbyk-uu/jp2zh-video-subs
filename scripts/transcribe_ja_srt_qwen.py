@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import gc
 import json
 import math
 import time
@@ -163,7 +164,7 @@ def production_metadata_chunks(raw: dict, chunk_results: list[ChunkResult]) -> l
                 "sentinel": {},
                 "recovery": {},
             }
-        for key in ("speech_regions", "sentinel", "recovery"):
+        for key in ("segments", "speech_regions", "sentinel", "recovery"):
             value = raw_chunk.get(key)
             if value is not None:
                 chunk[key] = value
@@ -1712,6 +1713,49 @@ def _serialize_items(items) -> list[dict]:
     ]
 
 
+def cue_in_stepdown_region(entry: SubtitleEntry, region: list[float]) -> bool:
+    start, end = region
+    return not entry.collapsed and start <= entry.start < end and entry.end <= end + 1e-9
+
+
+def _merge_time_spans(spans: list[tuple[float, float]], eps: float = 1e-6) -> list[tuple[float, float]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + eps:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _stepdown_covers_original(
+    parent_job: ChunkJob,
+    original: list[SubtitleEntry],
+    retries: list[tuple[ChunkJob, list[SubtitleEntry], dict]],
+) -> bool:
+    """Return True only when step-down retries cover all original cues (and parent audio if collapsed)."""
+    if not retries or not all(cues for _, cues, _ in retries):
+        return False
+    covered = _merge_time_spans([(sub.start, sub.end) for sub, _, _ in retries])
+
+    def span_covered(start: float, end: float) -> bool:
+        return any(cov_start <= start + 1e-9 and end <= cov_end + 1e-9 for cov_start, cov_end in covered)
+
+    if any(entry.collapsed for entry in original):
+        required_spans = (
+            [(parent_job.start + iv.start, parent_job.start + iv.end) for iv in parent_job.speech]
+            if parent_job.speech
+            else [(parent_job.start, parent_job.end)]
+        )
+        if not all(span_covered(s, e) for s, e in required_spans):
+            return False
+    return all(span_covered(entry.start, entry.end) for entry in original)
+
+
 def entries_from_raw(raw: dict, args: argparse.Namespace) -> list[SubtitleEntry]:
     """Rebuild cues from a dumped raw chunk stream, skipping the model entirely."""
     duration = raw["duration"]
@@ -1781,14 +1825,14 @@ def entries_from_raw(raw: dict, args: argparse.Namespace) -> list[SubtitleEntry]
         if anime_vad_only_raw:
             entries.extend(anime_vad_only_frame_entry(text, ch["start"], ch["end"]))
         else:
-            entries.extend(
-                chunk_entries(
-                    text, items, start=ch["start"], source_end=ch["end"],
-                    keep_lo=keep_lo, keep_hi=keep_hi,
-                    regroup_regions=[Interval(float(s), float(e)) for s, e in ch.get("regroup_regions", [])],
-                    args=args,
-                )
+            kept = chunk_entries(
+                text, items, start=ch["start"], source_end=ch["end"],
+                keep_lo=keep_lo, keep_hi=keep_hi,
+                regroup_regions=[Interval(float(s), float(e)) for s, e in ch.get("regroup_regions", [])],
+                args=args,
             )
+            replaced_regions = ch.get("stepdown_replaced_regions", [])
+            entries.extend(e for e in kept if not any(cue_in_stepdown_region(e, r) for r in replaced_regions))
     entries.sort(key=lambda e: e.start)
     return entries
 
@@ -1960,6 +2004,18 @@ def qwen_batch_token_budget(jobs: list[ChunkJob], args: argparse.Namespace) -> d
     }
 
 
+def duration_sorted_order(
+    items: list[_BatchItem],
+    duration_of: Callable[[_BatchItem], float],
+) -> list[int]:
+    """Return indices ordered longest-first with stable tie-breaking.
+
+    Grouping clips of similar length reduces padding waste across batches and
+    ensures any GPU OOM batch-size backoff happens on the heaviest first batch.
+    """
+    return sorted(range(len(items)), key=lambda idx: (-duration_of(items[idx]), idx))
+
+
 def run_resilient_batches(
     items: list[_BatchItem],
     batch_size: int,
@@ -2012,6 +2068,14 @@ def run_resilient_batches(
     return outputs, split_count
 
 
+def clear_failed_cuda_batch() -> None:
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list[ChunkResult], dict]:
     """anime-whisper text + standalone Qwen forced aligner, two-phase (generate-all then
     align-all). Reuses the existing VAD clip construction; WhisperSeg/semantic are Stage 3/4.
@@ -2021,7 +2085,6 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
     loads the standalone aligner, aligns every non-empty clip, then runs the collapse
     sentinel / recovery before the shared chunk_entries shaping.
     """
-    import gc
     import torch
     from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
@@ -2048,10 +2111,9 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
     gen_dtype = torch.float16 if "cuda" in str(args.device) else torch.float32
 
     # ---- Phase 1: generate all clip texts ----
-    processor = WhisperProcessor.from_pretrained(str(args.text_model))
-    text_model = WhisperForConditionalGeneration.from_pretrained(
-        str(args.text_model), dtype=gen_dtype
-    ).to(args.device)
+    model_path = str(Path(args.text_model).expanduser())
+    processor = WhisperProcessor.from_pretrained(model_path)
+    text_model = WhisperForConditionalGeneration.from_pretrained(model_path, dtype=gen_dtype).to(args.device)
     if torch.cuda.is_available() and "cuda" in str(args.device):
         torch.cuda.reset_peak_memory_stats(args.device)
     max_tokens = min(int(args.max_new_tokens), 444)
@@ -2082,11 +2144,6 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
             for text in processor.batch_decode(ids, skip_special_tokens=True)
         ]
 
-    def clear_cuda_oom() -> None:
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
     def report_oom_split(previous_size: int, next_size: int) -> None:
         print(
             f"warning: anime text batch {previous_size} ran out of GPU memory; "
@@ -2104,15 +2161,20 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
             flush=True,
         )
 
-    raw_texts, text_batch_splits = run_resilient_batches(
-        jobs,
+    text_order = duration_sorted_order(jobs, lambda job: job.end - job.start)
+    ordered_jobs = [jobs[i] for i in text_order]
+    ordered_raw_texts, text_batch_splits = run_resilient_batches(
+        ordered_jobs,
         text_batch_size,
         generate_text_batch,
         is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
-        clear_oom=clear_cuda_oom,
+        clear_oom=clear_failed_cuda_batch,
         on_split=report_oom_split,
         on_success=report_generation_progress,
     )
+    raw_texts = [""] * len(jobs)
+    for original_idx, text in zip(text_order, ordered_raw_texts):
+        raw_texts[original_idx] = text
     text_generation_seconds = time.time() - t0
     text_generation_peak_allocated_mib = (
         torch.cuda.max_memory_allocated(args.device) / (1024 * 1024)
@@ -2147,13 +2209,16 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
         )
         aligner_language = qwen_aligner_language(getattr(args, "language", None))
         t1 = time.time()
+        align_order = duration_sorted_order(idxs, lambda i: jobs[i].end - jobs[i].start)
+        ordered_idxs = [idxs[pos] for pos in align_order]
+
         def align_batch(gi):
             clips = [(audio[int(jobs[i].start * samplerate) : int(jobs[i].end * samplerate)], samplerate) for i in gi]
             return aligner.align(audio=clips, text=[clean_texts[i] for i in gi], language=[aligner_language] * len(gi))
 
         def record_alignment(done, results):
             nonlocal n_collapsed
-            gi = idxs[done - len(results):done]
+            gi = ordered_idxs[done - len(results):done]
             for i, res in zip(gi, results):
                 items = getattr(res, "items", None)
                 if items is None:
@@ -2172,9 +2237,9 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
                     n_collapsed += 1
             print(f"[anime-align] {done}/{len(idxs)} elapsed={time.time() - t1:.0f}s collapsed={n_collapsed}", flush=True)
         run_resilient_batches(
-            idxs, args.batch_size, align_batch,
+            ordered_idxs, args.batch_size, align_batch,
             is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
-            clear_oom=clear_cuda_oom, on_success=record_alignment, collect_outputs=False,
+            clear_oom=clear_failed_cuda_batch, on_success=record_alignment, collect_outputs=False,
         )
         del aligner
         gc.collect()
@@ -2317,6 +2382,10 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
 
     def run_jobs(job_list: list[ChunkJob], label: str, records: list | None = None) -> int:
         added = 0
+        order = duration_sorted_order(job_list, lambda job: job.end - job.start)
+        ordered_jobs = [job_list[i] for i in order]
+        results_by_index: list[tuple[object, dict, float] | None] = [None] * len(job_list)
+
         def infer(group):
             clips = [(audio[int(j.start * samplerate) : int(j.end * samplerate)], samplerate) for j in group]
             token_budget = qwen_batch_token_budget(group, args)
@@ -2335,91 +2404,97 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
                 if original_max_tokens is not None:
                     model.max_new_tokens = original_max_tokens
             elapsed = time.time() - t0
-            return [(result, token_budget, elapsed) for result in results]
+            per_clip_seconds = elapsed / max(1, len(group))
+            return [(result, token_budget, elapsed, per_clip_seconds) for result in results]
 
         def record_results(done, outputs):
-            nonlocal added
-            group = job_list[done - len(outputs):done]
-            for job, (result, token_budget, elapsed) in zip(group, outputs):
-                text = str(result.text or "").strip()
-                # Drop context echoes (the model regurgitating the biasing prompt on
-                # near-silent clips) before they become spurious cues.
-                display_text = "" if is_context_echo(text, context) else text
-                if use_vad_only:
-                    raw_items = []
-                    out_items = vad_only_items_for_text(display_text, job.end - job.start, job.speech)
-                    sentinel = {"status": "N/A", "reason": "vad_only"}
-                    recovery = {"applied": False, "strategy": "vad_only"}
-                else:
-                    items = getattr(result.time_stamps, "items", None) if result.time_stamps is not None else None
-                    raw_items = list(items or [])
-                    sentinel, recovery, out_items = _time_aligned_job(job, raw_items, args)
-                kept = chunk_entries(
-                    display_text, out_items, start=job.start, source_end=job.end,
-                    keep_lo=job.keep_lo, keep_hi=job.keep_hi,
-                    regroup_regions=job.regroup_regions,
-                    args=args,
-                )
-                entries.extend(kept)
-                added += len(kept)
-                chunk_record = {
-                    "start": job.start,
-                    "end": job.end,
-                    "keep_lo": job.keep_lo,
-                    "keep_hi": None if job.keep_hi == float("inf") else job.keep_hi,
-                    "left_boundary_reason": job.left_boundary_reason,
-                    "right_boundary_reason": job.right_boundary_reason,
-                    "language": str(result.language),
-                    "text": text,
-                    "pass": label,
-                    "speech_regions": [[iv.start, iv.end] for iv in job.speech],
-                    "regroup_regions": [[iv.start, iv.end] for iv in job.regroup_regions],
-                    "raw_items": _serialize_items(raw_items),
-                    "recovered_items": _serialize_items(out_items) if recovery.get("applied") else [],
-                    "sentinel": sentinel,
-                    "recovery": recovery,
-                    "token_budget": {
-                        "max_new_tokens": token_budget["batch_budget"],
-                        "max_tokens_per_second": float(getattr(args, "max_tokens_per_second", 0.0)),
-                    },
-                    "items": _serialize_items(out_items),
-                }
-                raw_chunks.append(chunk_record)
-                if records is not None:
-                    records.append((job, kept, sentinel.get("status"), chunk_record))
-                chunk_results.append(
-                    ChunkResult(
-                        start=job.start,
-                        end=job.end,
-                        language=str(result.language),
-                        text=text,
-                        segments=len(kept),
-                        seconds=elapsed / len(group),
-                        speech_regions=[[iv.start, iv.end] for iv in job.speech],
-                        sentinel=sentinel,
-                        recovery=recovery,
-                    )
-                )
-            last_text = str(result.text or "").strip()
+            batch_start = done - len(outputs)
+            for offset, (result, token_budget, _elapsed, per_clip_seconds) in enumerate(outputs):
+                results_by_index[order[batch_start + offset]] = (result, token_budget, per_clip_seconds)
+            last_result, last_budget, last_elapsed, _ = outputs[-1]
+            last_text = str(last_result.text or "").strip()
             print(
-                f"[{label}] {done}/{len(job_list)} batch_elapsed={elapsed:.2f}s "
-                f"max_new_tokens={token_budget['batch_budget']} text={last_text[:60]}",
+                f"[{label}] {done}/{len(job_list)} batch_elapsed={last_elapsed:.2f}s "
+                f"max_new_tokens={last_budget['batch_budget']} text={last_text[:60]}",
                 flush=True,
             )
+
         run_resilient_batches(
-            job_list, args.batch_size, infer,
+            ordered_jobs, args.batch_size, infer,
             is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
-            clear_oom=torch.cuda.empty_cache, on_success=record_results, collect_outputs=False,
+            clear_oom=clear_failed_cuda_batch, on_success=record_results, collect_outputs=False,
         )
+
+        for job, item in zip(job_list, results_by_index):
+            assert item is not None
+            result, token_budget, per_clip_seconds = item
+            text = str(result.text or "").strip()
+            # Drop context echoes (the model regurgitating the biasing prompt on
+            # near-silent clips) before they become spurious cues.
+            display_text = "" if is_context_echo(text, context) else text
+            if use_vad_only:
+                raw_items = []
+                out_items = vad_only_items_for_text(display_text, job.end - job.start, job.speech)
+                sentinel = {"status": "N/A", "reason": "vad_only"}
+                recovery = {"applied": False, "strategy": "vad_only"}
+            else:
+                items = getattr(result.time_stamps, "items", None) if result.time_stamps is not None else None
+                raw_items = list(items or [])
+                sentinel, recovery, out_items = _time_aligned_job(job, raw_items, args)
+            kept = chunk_entries(
+                display_text, out_items, start=job.start, source_end=job.end,
+                keep_lo=job.keep_lo, keep_hi=job.keep_hi,
+                regroup_regions=job.regroup_regions,
+                args=args,
+            )
+            entries.extend(kept)
+            added += len(kept)
+            chunk_record = {
+                "start": job.start,
+                "end": job.end,
+                "keep_lo": job.keep_lo,
+                "keep_hi": None if job.keep_hi == float("inf") else job.keep_hi,
+                "left_boundary_reason": job.left_boundary_reason,
+                "right_boundary_reason": job.right_boundary_reason,
+                "language": str(result.language),
+                "text": text,
+                "pass": label,
+                "speech_regions": [[iv.start, iv.end] for iv in job.speech],
+                "regroup_regions": [[iv.start, iv.end] for iv in job.regroup_regions],
+                "raw_items": _serialize_items(raw_items),
+                "recovered_items": _serialize_items(out_items) if recovery.get("applied") else [],
+                "sentinel": sentinel,
+                "recovery": recovery,
+                "token_budget": {
+                    "max_new_tokens": token_budget["batch_budget"],
+                    "max_tokens_per_second": float(getattr(args, "max_tokens_per_second", 0.0)),
+                },
+                "items": _serialize_items(out_items),
+            }
+            raw_chunks.append(chunk_record)
+            if records is not None:
+                records.append((job, kept, sentinel.get("status"), chunk_record))
+            chunk_results.append(
+                ChunkResult(
+                    start=job.start,
+                    end=job.end,
+                    language=str(result.language),
+                    text=text,
+                    segments=len(kept),
+                    seconds=per_clip_seconds,
+                    speech_regions=[[iv.start, iv.end] for iv in job.speech],
+                    sentinel=sentinel,
+                    recovery=recovery,
+                )
+            )
         return added
 
     main_records: list = []
     run_jobs(jobs, "main", records=main_records)
 
-    # Step-down retry (WJ qwen default): re-frame each collapsed job with a tighter
-    # WhisperSeg max_group and re-run transcribe, replacing the collapsed job's cues.
+    # Optional step-down retries collapsed jobs with tighter WhisperSeg frames.
     stepdown_stats: dict = {}
-    if getattr(args, "stepdown", True) and mode in {"vad", "whisperseg"}:
+    if getattr(args, "stepdown", QwenAsrConfig.stepdown) and mode in {"vad", "whisperseg"}:
         collapsed = [rec for rec in main_records if rec[2] == "COLLAPSED"]
         if collapsed:
             sub_jobs = reframe_collapsed_jobs(audio, samplerate, [rec[0] for rec in collapsed], args)
@@ -2427,18 +2502,36 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
             run_jobs(sub_jobs, "stepdown", records=replacements)
             by_parent = [[] for _ in collapsed]
             for sub, cues, _, raw_retry in replacements:
-                by_parent[sub.retry_parent].append((cues, raw_retry))
+                by_parent[sub.retry_parent].append((sub, cues, raw_retry))
             drop = set()
             added = 0
-            for (_, original, _, record), retries in zip(collapsed, by_parent):
-                if retries and (not original or all(cues for cues, _ in retries)):
+            for (parent_job, original, _, record), retries in zip(collapsed, by_parent):
+                if retries and (not original or _stepdown_covers_original(parent_job, original, retries)):
                     drop.update(id(entry) for entry in original)
                     record["superseded_by_stepdown"] = True
-                    added += sum(len(cues) for cues, _ in retries)
-                else:
-                    for cues, raw_retry in retries:
+                    added += sum(len(cues) for _, cues, _ in retries)
+                    continue
+
+                # For mixed results retain originals in empty subframes. A
+                # boundary-crossing or collapsed cue makes that local swap unsafe.
+                replaced_regions = []
+                replaced = set()
+                for sub, cues, raw_retry in retries:
+                    region = [sub.start, sub.end]
+                    overlapping = [entry for entry in original if entry.start < sub.end and (
+                        entry.end > sub.start or entry.start >= sub.start
+                    )]
+                    if cues and all(cue_in_stepdown_region(entry, region) for entry in overlapping):
+                        replaced_regions.append(region)
+                        replaced.update(id(entry) for entry in overlapping)
+                        added += len(cues)
+                    else:
                         drop.update(id(entry) for entry in cues)
                         raw_retry["discarded_retry"] = True
+                if replaced_regions:
+                    record["stepdown_replaced_regions"] = replaced_regions
+                    record["segments"] = len(original) - len(replaced)
+                    drop.update(replaced)
             entries[:] = [entry for entry in entries if id(entry) not in drop]
             stepdown_stats = {
                 "collapsed_jobs": len(collapsed),
@@ -2530,7 +2623,7 @@ def main() -> None:
 
     if raw is None:
         if args.text_backend == "anime":
-            if not Path(args.text_model).exists():
+            if not Path(args.text_model).expanduser().exists():
                 raise SystemExit(f"Missing anime-whisper model: {args.text_model}")
         elif not args.model.exists():
             raise SystemExit(f"Missing Qwen ASR model: {args.model}")

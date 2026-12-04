@@ -129,3 +129,71 @@ def test_lexical_short_replies_use_context_and_glossary_terms_match_occurrences(
     assert [t.source for t in relevant_terms("ご主人様。\n私の主人です。", DEFAULT_GLOSSARY)] == ["ご主人様", "主人"]
     assert not relevant_terms("主人公です。", DEFAULT_GLOSSARY)
     assert not glossary_issues("ご主人様。私の主人。", "主人。我丈夫。", DEFAULT_GLOSSARY)
+
+
+def test_goshujin_rule_distinguishes_female_master_and_bare_husband():
+    from translation_common import DEFAULT_GLOSSARY, glossary_issues, relevant_terms
+
+    assert not relevant_terms("女主人が話した。", DEFAULT_GLOSSARY)
+    source = "女主人が私の主人と話した。"
+    assert [term.source for term in relevant_terms(source, DEFAULT_GLOSSARY)] == ["主人"]
+    assert not glossary_issues(source, "女主人和我丈夫说话了。", DEFAULT_GLOSSARY)
+
+
+def test_load_glossary_file_supports_galtransl_tsv_and_json(tmp_path):
+    from translation_common import load_glossary_file
+
+    txt = tmp_path / "terms.txt"
+    txt.write_text(
+        "\ufeff# comment\n"
+        "お兄ちゃん->哥哥 #亲昵称呼\n"
+        "先生\t老师\t学校语境\n"
+        "先輩\t学长\n",
+        encoding="utf-8",
+    )
+    loaded = load_glossary_file(txt)
+    assert [(t.source, t.target, t.note) for t in loaded] == [
+        ("お兄ちゃん", "哥哥", "亲昵称呼"),
+        ("先生", "老师", "学校语境"),
+        ("先輩", "学长", ""),
+    ]
+
+    js = tmp_path / "terms.json"
+    js.write_text(
+        '[{"src": "主人", "dst": "老公", "info": "夫妻", "forbidden": ["主人"]},'
+        ' {"source": "先輩", "target": "前辈", "note": "职场"}]',
+        encoding="utf-8",
+    )
+    loaded_json = load_glossary_file(js)
+    assert [(t.source, t.target, t.note, t.forbidden) for t in loaded_json] == [
+        ("主人", "老公", "夫妻", ("主人",)),
+        ("先輩", "前辈", "职场", ()),
+    ]
+
+
+def test_load_glossary_file_rejects_invalid_entries(tmp_path):
+    import pytest
+    from translation_common import load_glossary_file
+
+    bad = tmp_path / "bad.txt"
+    bad.write_text("not a valid line\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"expected 'source->target \[#note\]' or tab-separated"):
+        load_glossary_file(bad)
+
+
+def test_resolve_glossary_merges_overrides_and_supports_no_glossary(tmp_path):
+    from translation_common import DEFAULT_GLOSSARY, resolve_glossary
+
+    custom = tmp_path / "custom.txt"
+    custom.write_text("主人->老公 #口语\n新詞->新词\n", encoding="utf-8")
+
+    merged = resolve_glossary(custom, no_glossary=False)
+    by_source = {term.source: term for term in merged}
+    assert by_source["主人"].target == "老公"
+    assert by_source["新詞"].target == "新词"
+    assert "契約" in by_source
+    assert len(merged) == len(DEFAULT_GLOSSARY) + 1
+
+    replaced = resolve_glossary(custom, no_glossary=True)
+    assert [t.source for t in replaced] == ["主人", "新詞"]
+    assert resolve_glossary(None, no_glossary=True) == ()

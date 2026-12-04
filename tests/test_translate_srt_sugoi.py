@@ -51,3 +51,11 @@ def test_single_cue_preserves_wrapped_english_and_retries_explanation():
             return {"choices": [{"message": {"content": next(self.outputs)}}]}
 
     assert translate_one(Responses(), "雨です。明日行きましょう。") == "It is raining. Let's go tomorrow."
+
+
+def test_preserves_short_english_vocalisations_without_accepting_runaway_output():
+    from translate_srt_sugoi import safe_translation
+
+    for text in ("Mmmmmmm...", "Uhhhhhh...", "Noooooo!"):
+        assert safe_translation("うーん", text)
+    assert not safe_translation("うーん", "m" * 30)

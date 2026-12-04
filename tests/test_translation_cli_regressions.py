@@ -15,14 +15,14 @@ class Completions:
         return {"choices": [{"message": {"content": next(self.outputs)}}]}
 
 
-def run_translator(monkeypatch, tmp_path, backend, sources, completions, *extra):
+def run_translator(monkeypatch, tmp_path, backend, sources, completions, *extra, spacing=3):
     module = importlib.import_module(f"translate_srt_{backend}")
     source = tmp_path / "input.srt"
     output = tmp_path / "output.srt"
     model = tmp_path / "stub.gguf"
     model.touch()
     source.write_text("".join(
-        f"{index}\n00:00:{index * 3:02},000 --> 00:00:{index * 3 + 1:02},000\n{text}\n\n"
+        f"{index}\n00:00:{index * spacing:02},000 --> 00:00:{index * spacing + 1:02},000\n{text}\n\n"
         for index, text in enumerate(sources, 1)
     ), encoding="utf-8")
     llm = Completions(completions)
@@ -34,7 +34,7 @@ def run_translator(monkeypatch, tmp_path, backend, sources, completions, *extra)
     module.main()
     entries = parse_srt(output)
     assert [(e.index, e.start, e.end) for e in entries] == [
-        (str(i), float(i * 3), float(i * 3 + 1)) for i in range(1, len(sources) + 1)
+        (str(i), float(i * spacing), float(i * spacing + 1)) for i in range(1, len(sources) + 1)
     ]
     return entries, output
 
@@ -176,3 +176,77 @@ def test_context_overflow_marks_one_cue_and_keeps_following_cues(monkeypatch, tm
     assert len(entries) == 3
     review = json.loads(output.with_suffix(".review.json").read_text(encoding="utf-8"))
     assert [cue["id"] for cue in review["cues"]] == ["2"]
+
+
+def test_sakura_adjacent_check_resets_between_scenes(monkeypatch, tmp_path):
+    entries, _ = run_translator(
+        monkeypatch, tmp_path, "sakura", ["向こうにいます。", "誰かがいる。"],
+        ["在那边。", "在那边。"], spacing=15,
+    )
+    assert [e.text for e in entries] == ["在那边。", "在那边。"]
+
+
+def test_sakura_adjacent_retry_rejects_glossary_violation_and_keeps_cache(monkeypatch, tmp_path):
+    entries, _ = run_translator(
+        monkeypatch, tmp_path, "sakura", ["向こうにいます。", "主人がいる。", "主人がいる。"],
+        ["在那边。", "在那边。", "主人在那边。"], "--context-size", "0",
+    )
+    assert [e.text for e in entries] == ["在那边。", "在那边。", "在那边。"]
+
+
+def test_translation_llama_budgets_rendered_string_with_control_tokens(monkeypatch):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from translation_llm import Llama, TranslationContextOverflow, TranslationLlama
+
+    llm = object.__new__(TranslationLlama)
+    llm._stack = ExitStack()
+    llm._model = SimpleNamespace(
+        add_bos_token=lambda: True, token_cls=lambda: -1,
+        add_eos_token=lambda: False, token_sep=lambda: 3,
+    )
+    llm.n_ctx = lambda: 8
+    llm.token_bos = lambda: 1
+    llm.tokenize = lambda text, *, add_bos, special: [2] * len(text.decode("utf-8"))
+    monkeypatch.setattr(Llama, "create_completion", lambda self, prompt, **kwargs: prompt)
+    with pytest.raises(TranslationContextOverflow):
+        llm.create_completion("日本語", max_tokens=4)
+    assert llm.create_completion("日本語", max_tokens=3) == "日本語"
+    assert llm.create_completion([1, 2, 2, 2, 3], max_tokens=3) == [1, 2, 2, 2, 3]
+
+
+@pytest.mark.parametrize("backend", ["galtransl", "sakura"])
+def test_custom_glossary_cli_flag_overrides_and_replaces_terms(monkeypatch, tmp_path, backend):
+    glossary = tmp_path / "custom.json"
+    glossary.write_text(
+        json.dumps([{"src": "契約", "dst": "约定", "forbidden": ["契约"]}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    entries, output = run_translator(
+        monkeypatch,
+        tmp_path,
+        backend,
+        ["契約を結ぶ。"],
+        ["缔结契约。", "缔结契约。"],
+        "--glossary",
+        str(glossary),
+    )
+    assert entries[0].text == "缔结契约。"
+    report = output.with_suffix(".terms.txt").read_text(encoding="utf-8")
+    assert "契約->约定" in report
+
+    # --no-glossary with --glossary uses only the custom glossary (drops built-in terms).
+    entries_only, output_only = run_translator(
+        monkeypatch,
+        tmp_path,
+        backend,
+        ["主人と話す。"],
+        ["和主人说话。"],
+        "--no-glossary",
+        "--glossary",
+        str(glossary),
+    )
+    assert entries_only[0].text == "和主人说话。"
+    report_only = output_only.with_suffix(".terms.txt").read_text(encoding="utf-8")
+    assert "No terminology issues detected." in report_only

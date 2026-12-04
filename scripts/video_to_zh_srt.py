@@ -11,12 +11,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 
 from atomic_io import atomic_copy_file, atomic_write_text
 from cli_config import (
@@ -50,12 +52,14 @@ from portable_runtime import project_root, scripts_dir
 from path_locks import path_locks
 from srt_utils import count_overlong_srt_lines, wrap_srt_display_file
 from target_languages import (
+    DEFAULT_OPENCC_CONFIG,
+    OPENCC_CONFIGS,
     TargetLanguage,
     output_language_suffix,
     resolve_translation_settings,
     translator_supports_target,
 )
-from translation_common import translation_review_path
+from translation_common import load_glossary_file, translation_review_path
 
 
 PROJECT_ROOT = project_root(Path(__file__))
@@ -285,10 +289,31 @@ def translation_is_complete(zh_srt: Path, ja_srt: Path) -> bool:
     return count > 0 and count == srt_cue_count(ja_srt)
 
 
+@contextmanager
+def snapshot_glossary_file(source: Path, job_dir: Path) -> Iterator[tuple[Path, dict[str, object]]]:
+    """Yield a private copy and the source identity of the exact bytes used by translation."""
+    resolved = source.expanduser().resolve()
+    with resolved.open("rb") as handle:
+        stat = os.fstat(handle.fileno())
+        data = handle.read()
+    identity = {
+        "path": str(resolved),
+        "size": len(data),
+        "mtime_ns": stat.st_mtime_ns,
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    with tempfile.TemporaryDirectory(prefix=".glossary-", dir=job_dir) as directory:
+        snapshot = Path(directory) / f"terms{resolved.suffix or '.txt'}"
+        snapshot.write_bytes(data)
+        yield snapshot, identity
+
+
 def translation_provenance(
     args: argparse.Namespace,
     ja_srt: Path | None = None,
     output_srt: Path | None = None,
+    *,
+    glossary_identity: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Settings that make a translated SRT unsafe to reuse across configurations."""
     translator = getattr(args, "translator", "galtransl")
@@ -305,16 +330,30 @@ def translation_provenance(
         "stage": "translation",
         "translator": translator,
         "translator_prompt_schema": {
-            "galtransl": "galtransl-v3-project-7",
-            "sakura": "sakura-v1-project-7",
-            "sugoi": "sugoi-numbered-batch-5",
+            "galtransl": "galtransl-v3-project-8",
+            "sakura": "sakura-v1-project-8",
+            "sugoi": "sugoi-numbered-batch-6",
         }.get(translator, "unknown"),
         "target_language": target,
         "context_size": settings.context_size,
         "translate_batch_size": settings.batch_size,
         "seed": getattr(args, "translate_seed", None),
         "flash_attn": bool(getattr(args, "translate_flash_attn", False)),
-        "opencc_config": "s2t" if target == TargetLanguage.TRADITIONAL_CHINESE.value else None,
+        "opencc_config": (
+            getattr(args, "opencc_config", DEFAULT_OPENCC_CONFIG)
+            if target == TargetLanguage.TRADITIONAL_CHINESE.value
+            else None
+        ),
+        "no_glossary": bool(getattr(args, "no_glossary", False)) if translator != "sugoi" else None,
+        "glossary": (
+            glossary_identity
+            if glossary_identity is not None
+            else (
+                hashed_output_identity(Path(args.glossary).expanduser())
+                if translator != "sugoi" and getattr(args, "glossary", None) is not None
+                else None
+            )
+        ),
         "display_wrap_max_chars": settings.wrap_chars,
         "lead_out_seconds": getattr(args, "lead_out_seconds", 0.5),
         "min_display_seconds": getattr(args, "min_display_seconds", 1.5),
@@ -349,8 +388,13 @@ def write_translation_provenance(
     args: argparse.Namespace,
     ja_srt: Path | None = None,
     output_srt: Path | None = None,
+    *,
+    glossary_identity: dict[str, object] | None = None,
 ) -> None:
-    atomic_write_json(path, translation_provenance(args, ja_srt, output_srt))
+    atomic_write_json(
+        path,
+        translation_provenance(args, ja_srt, output_srt, glossary_identity=glossary_identity),
+    )
 
 
 def audio_manifest_path(audio: Path) -> Path:
@@ -404,7 +448,7 @@ def asr_provenance(
     payload: dict[str, object] = {
         "schema": MANIFEST_SCHEMA,
         "stage": "asr",
-        "processing_schema": "asr-scene-timestamps-4",
+        "processing_schema": "asr-scene-timestamps-5",
         "backend": args.asr,
         "settings": asdict(cfg),
         "input": hashed_output_identity(audio),
@@ -593,10 +637,14 @@ def validate_job_paths(
     # Batch control files must never alias an input or a stage artifact. In
     # particular, EventWriter opens its file in truncating mode before extraction.
     controls: dict[str, Path] = {}
-    for label, attribute in (("event log", "event_log"), ("cancellation file", "cancel_file")):
+    for label, attribute in (
+        ("event log", "event_log"),
+        ("cancellation file", "cancel_file"),
+        ("glossary file", "glossary"),
+    ):
         path = getattr(args, attribute, None)
         if path is not None:
-            controls[label] = Path(path)
+            controls[label] = Path(path).expanduser()
     if getattr(args, "quality_report", False) and not getattr(args, "skip_quality_report", False):
         controls["metrics log"] = args.work_dir / "metrics.jsonl"
     control_keys: dict[str, str] = {}
@@ -872,6 +920,11 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
         )
     if translator == "sugoi" and getattr(args, "context_size", None) is not None:
         raise SystemExit("--context-size is not supported by the Sugoi translator.")
+    if translator == "sugoi" and getattr(args, "glossary", None) is not None:
+        raise SystemExit("--glossary is not supported by the Sugoi translator.")
+    opencc_config = getattr(args, "opencc_config", DEFAULT_OPENCC_CONFIG)
+    if opencc_config not in OPENCC_CONFIGS:
+        raise SystemExit(f"--opencc-config must be one of: {', '.join(OPENCC_CONFIGS)}")
     if args.asr == "qwen":
         cfg = asr_cfg
         if (
@@ -976,6 +1029,11 @@ def build_translate_command(args: argparse.Namespace, input_srt: Path, output_sr
         command.extend(("--seed", str(args.translate_seed)))
     if getattr(args, "translate_flash_attn", False):
         command.append("--flash-attn")
+    if args.translator in ("galtransl", "sakura"):
+        if getattr(args, "glossary", None) is not None:
+            command.extend(("--glossary", str(Path(args.glossary).expanduser())))
+        if getattr(args, "no_glossary", False):
+            command.append("--no-glossary")
     return command
 
 
@@ -1257,6 +1315,7 @@ def process_video_stages(
     # cue text with generic OpenCC s2t before wrapping/ASS generation.
     translated_output = output
     translate_post_commands: list[list[str]] = []
+    opencc_config = getattr(args, "opencc_config", DEFAULT_OPENCC_CONFIG)
     if target_language == TargetLanguage.TRADITIONAL_CHINESE.value:
         translated_output = job_dir / f"{video.stem}.zh-s.srt"
         translate_post_commands.append([
@@ -1266,9 +1325,9 @@ def process_video_stages(
             "--output",
             str(output),
             "--config",
-            "s2t",
+            opencc_config,
         ])
-    translate_command = build_translate_command(args, translate_input_srt, translated_output)
+    glossary_identity: dict[str, object] | None = None
     if (
         args.resume
         and translation_is_complete(output, translate_input_srt)
@@ -1282,11 +1341,20 @@ def process_video_stages(
         translation_ran = False
     else:
         translation_manifest.unlink(missing_ok=True)
-        run_stage_command(
-            "translate", translate_command, log, events, cancel_token, video, job_index, job_total,
-            post_commands=translate_post_commands,
-            progress_total=srt_cue_count(translate_input_srt),
-        )
+        with ExitStack() as stack:
+            translate_args = args
+            if getattr(args, "translator", "galtransl") != "sugoi" and getattr(args, "glossary", None) is not None:
+                snapshot, glossary_identity = stack.enter_context(
+                    snapshot_glossary_file(Path(args.glossary), job_dir)
+                )
+                translate_args = argparse.Namespace(**vars(args))
+                translate_args.glossary = snapshot
+            translate_command = build_translate_command(translate_args, translate_input_srt, translated_output)
+            run_stage_command(
+                "translate", translate_command, log, events, cancel_token, video, job_index, job_total,
+                post_commands=translate_post_commands,
+                progress_total=srt_cue_count(translate_input_srt),
+            )
         translation_ran = True
 
     wrap_max_chars = resolve_translation_settings(
@@ -1319,7 +1387,7 @@ def process_video_stages(
     if review_source != output and review:
         if review_count:
             from opencc import OpenCC
-            converter = OpenCC("s2t")
+            converter = OpenCC(opencc_config)
             for cue in review.get("cues", []):
                 if isinstance(cue.get("output"), str):
                     cue["output"] = converter.convert(cue["output"])
@@ -1331,7 +1399,11 @@ def process_video_stages(
                     **_stage_fields(video, job_index, job_total, "translate"))
     elif translation_ran:
         write_translation_provenance(
-            translation_manifest, args, translate_input_srt, output
+            translation_manifest,
+            args,
+            translate_input_srt,
+            output,
+            glossary_identity=glossary_identity,
         )
 
     bilingual_output: Path | None = None
@@ -1525,6 +1597,23 @@ def main() -> None:
     )
     parser.add_argument("--translate-seed", type=int, help="Override the translator sampling seed")
     parser.add_argument("--translate-flash-attn", action="store_true", help="Enable llama.cpp flash attention")
+    parser.add_argument(
+        "--glossary",
+        type=Path,
+        default=None,
+        help="Optional custom glossary file (src->dst #note or JSON) merged over built-in terms for GalTransl/Sakura",
+    )
+    parser.add_argument(
+        "--no-glossary",
+        action="store_true",
+        help="Disable built-in Chinese translation glossary (still loads --glossary if given)",
+    )
+    parser.add_argument(
+        "--opencc-config",
+        choices=OPENCC_CONFIGS,
+        default=DEFAULT_OPENCC_CONFIG,
+        help="OpenCC conversion profile for zh-Hant: s2t (default), s2tw, s2twp (Taiwan phrases), or s2hk",
+    )
     parser.add_argument("--language", default="ja")
     parser.add_argument(
         "--target-language",
@@ -1703,10 +1792,10 @@ def main() -> None:
 
     asr_cfg = asr_config_for_command(args)
     if asr_cfg.vad_chunks:
-        require_file(Path(asr_cfg.whisperseg_model), "WhisperSeg ONNX model")
+        require_file(Path(asr_cfg.whisperseg_model).expanduser(), "WhisperSeg ONNX model")
     if args.asr == "anime":
         anime_cfg = asr_cfg
-        require_file(Path(anime_cfg.text_model), "anime-whisper model")
+        require_file(Path(anime_cfg.text_model).expanduser(), "anime-whisper model")
         if anime_cfg.timestamp_mode != "vad_only":
             require_file(QWEN_ALIGNER_MODEL, "Qwen3 forced aligner")
         require_file(QWEN_TRANSCRIBE_SCRIPT, "transcription script")
@@ -1727,6 +1816,14 @@ def main() -> None:
     if args.target_language == TargetLanguage.TRADITIONAL_CHINESE.value:
         require_file(OPENCC_SCRIPT, "OpenCC subtitle converter")
         require_python_module("opencc", "OpenCC")
+    if args.glossary is not None:
+        glossary_path = args.glossary.expanduser().resolve()
+        require_file(glossary_path, "glossary file")
+        try:
+            load_glossary_file(glossary_path)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Invalid glossary file {glossary_path}: {exc}") from exc
+        args.glossary = glossary_path
     require_file(QUALITY_REPORT_SCRIPT, "quality report script")
     if args.bilingual:
         require_file(BILINGUAL_SCRIPT, "bilingual ASS script")

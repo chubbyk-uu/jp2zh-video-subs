@@ -85,6 +85,85 @@ class GlossaryTermLike(Protocol):
 GlossaryT = TypeVar("GlossaryT", bound=GlossaryTermLike)
 
 
+def _parse_forbidden(value: object, location: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        return tuple(items)
+    if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+        return tuple(item.strip() for item in value if item.strip())
+    raise ValueError(f"{location}: 'forbidden' must be a string or list of strings")
+
+
+def load_glossary_file(path: Path) -> tuple[GlossaryTerm, ...]:
+    """Load custom glossary entries from GalTransl text (`src->dst #note`) or JSON."""
+    raw = path.read_text(encoding="utf-8-sig")
+    terms: list[GlossaryTerm] = []
+    if path.suffix.lower() == ".json":
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}: invalid JSON: {exc}") from exc
+        if not isinstance(payload, list):
+            raise ValueError(f"{path}: JSON glossary must be a list of objects")
+        for idx, item in enumerate(payload, start=1):
+            location = f"{path}[{idx}]"
+            if not isinstance(item, dict):
+                raise ValueError(f"{location}: entry must be a JSON object")
+            source = str(item.get("src", item.get("source", "")) or "").strip()
+            target = str(item.get("dst", item.get("target", "")) or "").strip()
+            note = str(item.get("info", item.get("note", "")) or "").strip()
+            if not source or not target:
+                raise ValueError(f"{location}: both 'src'/'source' and 'dst'/'target' are required")
+            forbidden = _parse_forbidden(item.get("forbidden"), location)
+            terms.append(GlossaryTerm(source=source, target=target, note=note, forbidden=forbidden))
+        return tuple(terms)
+
+    for lineno, raw_line in enumerate(raw.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if "->" in line:
+            lhs, rhs = line.split("->", 1)
+            target_part, _, note_part = rhs.partition("#")
+            source, target, note = lhs.strip(), target_part.strip(), note_part.strip()
+        elif "\t" in line:
+            parts = line.split("\t")
+            source = parts[0].strip()
+            target = parts[1].strip() if len(parts) > 1 else ""
+            note = parts[2].strip().lstrip("#").strip() if len(parts) > 2 else ""
+        else:
+            raise ValueError(
+                f"{path}:{lineno}: expected 'source->target [#note]' or tab-separated columns"
+            )
+        if not source or not target:
+            raise ValueError(f"{path}:{lineno}: glossary source and target must be non-empty")
+        terms.append(GlossaryTerm(source=source, target=target, note=note))
+    return tuple(terms)
+
+
+def resolve_glossary(
+    glossary_path: Path | None = None,
+    *,
+    no_glossary: bool = False,
+) -> tuple[GlossaryTerm, ...]:
+    """Combine optional custom glossary entries with DEFAULT_GLOSSARY.
+
+    Custom entries override built-in terms with the same source string. Passing
+    ``no_glossary=True`` drops the built-in terms while still allowing an
+    explicit ``glossary_path`` to act as a full replacement.
+    """
+    base: tuple[GlossaryTerm, ...] = () if no_glossary else DEFAULT_GLOSSARY
+    if glossary_path is None:
+        return base
+    custom = load_glossary_file(glossary_path.expanduser())
+    merged: dict[str, GlossaryTerm] = {term.source: term for term in base}
+    for term in custom:
+        merged[term.source] = term
+    return tuple(merged.values())
+
+
 def relevant_terms(text: str, glossary: tuple[GlossaryT, ...]) -> list[GlossaryT]:
     """Return source-matched glossary terms, keeping only the longest overlapping term."""
     kept: list[GlossaryT] = []
@@ -93,8 +172,10 @@ def relevant_terms(text: str, glossary: tuple[GlossaryT, ...]) -> list[GlossaryT
         if not term.source:
             continue
         for match in re.finditer(re.escape(term.source), text):
-            if term.source == "主人" and text.startswith("主人公", match.start()):
-                continue
+            if term.source == "主人":
+                start, end = match.span()
+                if text[max(0, start - 1):start] == "女" or text[end:end + 1] == "公":
+                    continue
             span = range(*match.span())
             if occupied.isdisjoint(span):
                 occupied.update(span)
@@ -112,7 +193,7 @@ def glossary_issues(source: str, translated: str, glossary: tuple[GlossaryTerm, 
     terms = matched_glossary_terms(source, glossary)
     allowed = {term.target for term in terms}
     for term in terms:
-        candidate = translated.replace("主人公", "") if term.source == "主人" else translated
+        candidate = re.sub(r"女主人|主人公", "", translated) if term.source == "主人" else translated
         if any(item in candidate and item not in allowed for item in term.forbidden):
             issues.append(term)
     return issues
@@ -236,7 +317,7 @@ def write_terms_report(
 
 
 def is_short_vocalisation(text: str) -> bool:
-    return len(text) <= 16 and bool(re.fullmatch(r"(?:[哈啊哦嗯呵嘿呜…！!.？?]+|[aAhHoOwW]+[!.?]*)", text))
+    return len(text) <= 16 and bool(re.fullmatch(r"(?:[哈啊哦嗯呵嘿呜…！!.？?]+|(?:[ahow]+|m+|uh+|no+)[!.?…]*)", text, flags=re.IGNORECASE))
 
 
 def looks_degenerate(source: str, text: str) -> bool:

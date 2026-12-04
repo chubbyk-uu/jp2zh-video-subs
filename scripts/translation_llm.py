@@ -9,11 +9,27 @@ class TranslationContextOverflow(Exception):
 
 class TranslationLlama(Llama):
     def create_completion(self, prompt, *, max_tokens=16, **kwargs):
-        # The chat handler passes the final token IDs, including the template's
-        # control tokens. Check that exact prompt before llama.cpp starts generation.
-        if isinstance(prompt, list) and max_tokens and len(prompt) + max_tokens > self.n_ctx():
-            raise TranslationContextOverflow
-        return super().create_completion(prompt, max_tokens=max_tokens, **kwargs)
+        if kwargs.get("suffix") is None:
+            if isinstance(prompt, str):
+                # Match llama-cpp-python's text completion path, which adds
+                # model-specific BOS/CLS and EOS/SEP outside tokenize().
+                token_count = len(self.tokenize(prompt.encode("utf-8"), add_bos=False, special=True)) if prompt else 0
+                token_count += int(self._model.add_bos_token() and (
+                    self._model.token_cls() != -1 or self.token_bos() != -1
+                ))
+                token_count += int(self._model.add_eos_token() or self._model.token_sep() != -1)
+            else:
+                token_count = len(prompt)
+            remaining = self.n_ctx() - token_count
+            if remaining <= 0 or (max_tokens is not None and max_tokens > remaining):
+                raise TranslationContextOverflow
+        try:
+            return super().create_completion(prompt, max_tokens=max_tokens, **kwargs)
+        except ValueError as exc:
+            if str(exc).startswith("Requested tokens (") and " exceed context window of " in str(exc):
+                raise TranslationContextOverflow from exc
+            raise
+
 
 
 def translate_chat(llm, build_messages, history, *, max_tokens, trim_history=True, **generation):

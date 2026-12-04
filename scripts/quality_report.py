@@ -15,6 +15,7 @@ from cli_config import add_dataclass_arguments, config_from_namespace
 from evaluation_core import compare_subtitles, full_span_gaps, load_subtitles
 from path_locks import path_locks
 from pipeline_configs import (
+    DEFAULT_WHISPERSEG_MODEL,
     QualityReportConfig,
     raise_for_config_issues,
     validate_quality_config,
@@ -256,7 +257,7 @@ def speech_intervals_for_report(
         return (
             speech_intervals_from_whisperseg_audio(
                 audio_path,
-                getattr(args, "whisperseg_model", "models/whisperseg/model.onnx"),
+                getattr(args, "whisperseg_model", DEFAULT_WHISPERSEG_MODEL),
                 getattr(args, "whisperseg_threshold", 0.35),
                 getattr(args, "whisperseg_max_speech", 5.0),
                 getattr(args, "whisperseg_hard_max_speech", getattr(args, "whisperseg_max_speech", 5.0)),

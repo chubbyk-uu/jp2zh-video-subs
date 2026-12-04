@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from atomic_io import atomic_write_text
+from target_languages import DEFAULT_OPENCC_CONFIG
 
 
 def convert_srt_text(content: str, converter) -> str:
@@ -21,7 +22,7 @@ def convert_srt_text(content: str, converter) -> str:
     return "\n\n".join(converted) + trailing_newline
 
 
-def convert_srt(source: Path, output: Path, config: str = "s2t") -> None:
+def convert_srt(source: Path, output: Path, config: str = DEFAULT_OPENCC_CONFIG) -> None:
     from opencc import OpenCC
 
     result = convert_srt_text(source.read_text(encoding="utf-8-sig"), OpenCC(config))
@@ -32,7 +33,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Convert SRT subtitle text with OpenCC.")
     parser.add_argument("input", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--config", default="s2t", help="OpenCC conversion config (default: s2t)")
+    parser.add_argument(
+        "--config",
+        default=DEFAULT_OPENCC_CONFIG,
+        help="OpenCC conversion config (default: s2t)",
+    )
     return parser
 
 

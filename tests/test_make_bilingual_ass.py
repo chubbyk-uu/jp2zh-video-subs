@@ -174,3 +174,20 @@ def test_ass_escapes_only_control_sequences_and_wraps_wide_japanese():
     bottom = content.split(r"{\rJA}")[-1].strip()
     assert r"\N" in bottom
     assert bottom.replace(r"\N", "") == text
+
+
+@pytest.mark.skipif(not (DEFAULT_GENDER_MODEL / "model.safetensors").is_file(), reason="ECAPA model not downloaded")
+def test_gender_probabilities_accepts_48khz_audio(tmp_path, monkeypatch):
+    from scipy import signal
+
+    sf = pytest.importorskip("soundfile")
+    pytest.importorskip("torch")
+    audio, sr = sf.read(DEFAULT_GENDER_MODEL / "example1.wav", dtype="float32")
+    path = tmp_path / "48k.wav"
+    resample_poly = signal.resample_poly
+    sf.write(path, resample_poly(audio, 48000, sr), 48000)
+    # Exercise the dtype boundary independently of SciPy's current dtype policy.
+    monkeypatch.setattr(signal, "resample_poly",
+                        lambda *args, **kwargs: resample_poly(*args, **kwargs).astype("float64"))
+    male, female = gender_probabilities([AssEntry("1", 0, 1, "test")], path, DEFAULT_GENDER_MODEL)["1"]
+    assert female > male
