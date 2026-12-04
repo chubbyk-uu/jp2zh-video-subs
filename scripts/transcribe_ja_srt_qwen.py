@@ -2004,18 +2004,6 @@ def qwen_batch_token_budget(jobs: list[ChunkJob], args: argparse.Namespace) -> d
     }
 
 
-def duration_sorted_order(
-    items: list[_BatchItem],
-    duration_of: Callable[[_BatchItem], float],
-) -> list[int]:
-    """Return indices ordered longest-first with stable tie-breaking.
-
-    Grouping clips of similar length reduces padding waste across batches and
-    ensures any GPU OOM batch-size backoff happens on the heaviest first batch.
-    """
-    return sorted(range(len(items)), key=lambda idx: (-duration_of(items[idx]), idx))
-
-
 def run_resilient_batches(
     items: list[_BatchItem],
     batch_size: int,
@@ -2161,10 +2149,8 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
             flush=True,
         )
 
-    text_order = duration_sorted_order(jobs, lambda job: job.end - job.start)
-    ordered_jobs = [jobs[i] for i in text_order]
-    ordered_raw_texts, text_batch_splits = run_resilient_batches(
-        ordered_jobs,
+    raw_texts, text_batch_splits = run_resilient_batches(
+        jobs,
         text_batch_size,
         generate_text_batch,
         is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
@@ -2172,9 +2158,6 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
         on_split=report_oom_split,
         on_success=report_generation_progress,
     )
-    raw_texts = [""] * len(jobs)
-    for original_idx, text in zip(text_order, ordered_raw_texts):
-        raw_texts[original_idx] = text
     text_generation_seconds = time.time() - t0
     text_generation_peak_allocated_mib = (
         torch.cuda.max_memory_allocated(args.device) / (1024 * 1024)
@@ -2209,8 +2192,6 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
         )
         aligner_language = qwen_aligner_language(getattr(args, "language", None))
         t1 = time.time()
-        align_order = duration_sorted_order(idxs, lambda i: jobs[i].end - jobs[i].start)
-        ordered_idxs = [idxs[pos] for pos in align_order]
 
         def align_batch(gi):
             clips = [(audio[int(jobs[i].start * samplerate) : int(jobs[i].end * samplerate)], samplerate) for i in gi]
@@ -2218,7 +2199,7 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
 
         def record_alignment(done, results):
             nonlocal n_collapsed
-            gi = ordered_idxs[done - len(results):done]
+            gi = idxs[done - len(results):done]
             for i, res in zip(gi, results):
                 items = getattr(res, "items", None)
                 if items is None:
@@ -2237,7 +2218,7 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
                     n_collapsed += 1
             print(f"[anime-align] {done}/{len(idxs)} elapsed={time.time() - t1:.0f}s collapsed={n_collapsed}", flush=True)
         run_resilient_batches(
-            ordered_idxs, args.batch_size, align_batch,
+            idxs, args.batch_size, align_batch,
             is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
             clear_oom=clear_failed_cuda_batch, on_success=record_alignment, collect_outputs=False,
         )
@@ -2382,9 +2363,6 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
 
     def run_jobs(job_list: list[ChunkJob], label: str, records: list | None = None) -> int:
         added = 0
-        order = duration_sorted_order(job_list, lambda job: job.end - job.start)
-        ordered_jobs = [job_list[i] for i in order]
-        results_by_index: list[tuple[object, dict, float] | None] = [None] * len(job_list)
 
         def infer(group):
             clips = [(audio[int(j.start * samplerate) : int(j.end * samplerate)], samplerate) for j in group]
@@ -2407,10 +2385,7 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
             per_clip_seconds = elapsed / max(1, len(group))
             return [(result, token_budget, elapsed, per_clip_seconds) for result in results]
 
-        def record_results(done, outputs):
-            batch_start = done - len(outputs)
-            for offset, (result, token_budget, _elapsed, per_clip_seconds) in enumerate(outputs):
-                results_by_index[order[batch_start + offset]] = (result, token_budget, per_clip_seconds)
+        def report_inference_progress(done, outputs):
             last_result, last_budget, last_elapsed, _ = outputs[-1]
             last_text = str(last_result.text or "").strip()
             print(
@@ -2419,15 +2394,13 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
                 flush=True,
             )
 
-        run_resilient_batches(
-            ordered_jobs, args.batch_size, infer,
+        results, _ = run_resilient_batches(
+            job_list, args.batch_size, infer,
             is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
-            clear_oom=clear_failed_cuda_batch, on_success=record_results, collect_outputs=False,
+            clear_oom=clear_failed_cuda_batch, on_success=report_inference_progress,
         )
 
-        for job, item in zip(job_list, results_by_index):
-            assert item is not None
-            result, token_budget, per_clip_seconds = item
+        for job, (result, token_budget, _elapsed, per_clip_seconds) in zip(job_list, results):
             text = str(result.text or "").strip()
             # Drop context echoes (the model regurgitating the biasing prompt on
             # near-silent clips) before they become spurious cues.

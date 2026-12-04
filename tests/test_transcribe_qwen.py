@@ -2122,15 +2122,7 @@ def test_partial_stepdown_replaces_only_covered_subframe_and_preserves_later_cue
     assert sum(chunk["segments"] for chunk in asr.production_metadata_chunks(raw, chunks)) == 2
 
 
-def test_duration_sorted_order_longest_first_and_stable_ties():
-    from transcribe_ja_srt_qwen import duration_sorted_order
-
-    durations = [1.0, 4.0, 2.0, 4.0, 0.5]
-    assert duration_sorted_order(durations, lambda x: x) == [1, 3, 2, 0, 4]
-    assert duration_sorted_order([], lambda x: x) == []
-
-
-def test_transcribe_qwen_batches_longest_first_and_restores_chronological_order(monkeypatch):
+def test_transcribe_qwen_batches_in_chronological_order(monkeypatch):
     import transcribe_ja_srt_qwen as asr
 
     seen_batches: list[list[float]] = []
@@ -2162,14 +2154,14 @@ def test_transcribe_qwen_batches_longest_first_and_restores_chronological_order(
     asr.normalize_runtime_args(args)
     entries, chunks, raw = transcribe_qwen(args)
 
-    assert seen_batches == [[3.0, 2.0], [1.0]]
+    assert seen_batches == [[1.0, 3.0], [2.0]]
     assert [e.text for e in entries] == ["短い。", "長い台詞。", "中くらい。"]
     assert [(c.start, c.end) for c in chunks] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
     assert [(c["start"], c["end"]) for c in raw["chunks"]] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
     assert asr.entries_from_raw(raw, args) == entries
 
 
-def test_transcribe_anime_batches_longest_first_and_restores_chronological_order(monkeypatch):
+def test_transcribe_anime_batches_in_chronological_order(monkeypatch):
     import transcribe_ja_srt_qwen as asr
 
     seen_gen_batches: list[list[float]] = []
@@ -2259,8 +2251,8 @@ def test_transcribe_anime_batches_longest_first_and_restores_chronological_order
     asr.normalize_runtime_args(args)
     entries, chunks, raw = asr.transcribe_anime(args)
 
-    assert seen_gen_batches == [[3.0, 2.0], [1.0]]
-    assert seen_align_batches == [[3.0, 2.0], [1.0]]
+    assert seen_gen_batches == [[1.0, 3.0], [2.0]]
+    assert seen_align_batches == [[1.0, 3.0], [2.0]]
     assert [e.text for e in entries] == ["短い。", "長い台詞。", "中くらい。"]
     assert [(c.start, c.end) for c in chunks] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
     assert [(c["start"], c["end"]) for c in raw["chunks"]] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
