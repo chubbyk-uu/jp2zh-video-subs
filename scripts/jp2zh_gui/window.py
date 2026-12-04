@@ -4,6 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import json
+import os
+import re
 import sys
 
 from PySide6.QtCore import QCoreApplication, QPoint, QProcess, QSettings, Qt, QUrl
@@ -232,6 +234,7 @@ class AdvancedSettingsDialog(QDialog):
         self.wrap_check = QCheckBox()
         self.wrap_spin = QSpinBox()
         self.wrap_spin.setRange(1, 200)
+        self.wrap_spin.setEnabled(self.wrap_check.isChecked())
         self.wrap_check.toggled.connect(self.wrap_spin.setEnabled)
         self.wrap_limit_label = QLabel()
         style_form.addRow(self.wrap_check)
@@ -887,6 +890,7 @@ class MainWindow(QMainWindow):
         for edit in (self.output_edit, self.work_edit):
             edit.textChanged.connect(edit.setToolTip)
         self._device_probe.finished.connect(self._device_probe_finished)
+        self._device_probe.errorOccurred.connect(self._device_probe_error)
         self.controller.task_updated.connect(self._update_task_row)
         self.controller.log_received.connect(self._append_log)
         self.controller.overall_progress_changed.connect(self.overall_progress.setValue)
@@ -1013,14 +1017,14 @@ class MainWindow(QMainWindow):
         if self.controller.is_running:
             return 0
         videos = discover_dropped_videos(paths, self.recursive_check.isChecked())
-        existing = {str(task.video).casefold() for task in self.tasks}
+        existing = {os.path.normcase(task.video) for task in self.tasks}
         added = 0
         for video in videos:
-            if str(video).casefold() in existing:
+            if os.path.normcase(video) in existing:
                 continue
             task = GuiTask(video)
             self.tasks.append(task)
-            existing.add(str(video).casefold())
+            existing.add(os.path.normcase(video))
             self._append_task_row(task)
             added += 1
         return added
@@ -1148,6 +1152,11 @@ class MainWindow(QMainWindow):
         probe_script = Path(__file__).with_name("device_probe.py")
         self._device_probe.start(sys.executable, [str(probe_script)])
 
+    def _device_probe_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.FailedToStart:
+            self._device_probe_finished(-1, QProcess.ExitStatus.CrashExit)
+            self.device_status_label.setToolTip(self._device_probe.errorString())
+
     def _device_probe_finished(self, exit_code: int, _status: QProcess.ExitStatus) -> None:
         self.refresh_device_button.setText(self.tr("Refresh"))
         if exit_code != 0:
@@ -1157,9 +1166,16 @@ class MainWindow(QMainWindow):
             self.device_status_label.setStyleSheet("color: #c0392b;")
             self.device_status_label.setToolTip(detail)
             return
-        try:
-            data = json.loads(bytes(self._device_probe.readAllStandardOutput()).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        data = None
+        for line in reversed(bytes(self._device_probe.readAllStandardOutput()).splitlines()):
+            try:
+                payload = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(payload, dict) and "torch_cuda" in payload:
+                data = payload
+                break
+        if data is None:
             self._device_probe_state = "invalid"
             self.device_status_label.setText(self.tr("Device: could not parse probe result"))
             self.device_status_label.setStyleSheet("color: #c0392b;")
@@ -1240,6 +1256,10 @@ class MainWindow(QMainWindow):
         if not any(task.status == TaskStatus.WAITING for task in self.tasks):
             QMessageBox.information(self, self.tr("No tasks"), self.tr("Add a video task first."))
             return
+        if not self.output_edit.text().strip() or not self.work_edit.text().strip():
+            QMessageBox.warning(self, self.tr("Invalid settings"),
+                                self.tr("Select an output directory and a work directory."))
+            return
         config = self._config_from_ui()
         errors = config.validate()
         if errors:
@@ -1299,6 +1319,8 @@ class MainWindow(QMainWindow):
             settings=self.settings,
         )
         dialog.models_changed.connect(self._update_model_status)
+        if self.probe_on_startup_action.isChecked():
+            dialog.controller.finished.connect(lambda success, _cancelled: self._start_device_probe() if success else None)
         dialog.exec()
         self._update_model_status()
 
@@ -1480,14 +1502,13 @@ class MainWindow(QMainWindow):
         self.ja_font_combo.setCurrentFont(QFont(self.settings.value("ja_font", defaults.bilingual_ja_font, str)))
         self.zh_size_spin.setValue(self.settings.value("zh_size", defaults.bilingual_zh_font_size, int))
         self.ja_size_spin.setValue(self.settings.value("ja_size", defaults.bilingual_ja_font_size, int))
-        self.zh_colour_edit.setText(self.settings.value("zh_colour", defaults.bilingual_zh_colour, str))
-        self.ja_colour_edit.setText(self.settings.value("ja_colour", defaults.bilingual_ja_colour, str))
-        self.male_colour_edit.setText(self.settings.value("male_colour", defaults.bilingual_male_colour, str))
-        self.female_colour_edit.setText(self.settings.value("female_colour", defaults.bilingual_female_colour, str))
         for key, edit in (
             ("zh", self.zh_colour_edit), ("ja", self.ja_colour_edit),
             ("male", self.male_colour_edit), ("female", self.female_colour_edit),
         ):
+            default = getattr(defaults, f"bilingual_{key}_colour")
+            value = self.settings.value(f"{key}_colour", default, str)
+            edit.setText(value if re.fullmatch(r"&H[0-9A-Fa-f]{8}", value or "") else default)
             self.advanced_dialog._refresh_colour_button(edit, self.colour_buttons[key])
         for edit in (self.output_edit, self.work_edit):
             edit.setCursorPosition(0)

@@ -767,7 +767,7 @@ def test_whisperseg_resolve_model_path_local_only(tmp_path, monkeypatch):
         whisperseg_vad.resolve_model_path()
 
 
-def test_whisperseg_marks_forced_max_speech_without_changing_spans():
+def test_whisperseg_marks_forced_max_speech_and_shares_padding():
     """A continuous probability run carries explicit force-cut provenance."""
     vad = whisperseg_vad.WhisperSegVAD("unused.onnx", max_speech_duration_s=5.0)
     # 20 ms frames: a 12 s continuous run forces a 5 s close, then ends at EOF.
@@ -775,7 +775,8 @@ def test_whisperseg_marks_forced_max_speech_without_changing_spans():
 
     assert segments[0].end_reason == "forced_max_speech"
     assert segments[0].start == pytest.approx(0.0)
-    assert segments[0].end == pytest.approx(5.04)  # existing overlap-prevented padding
+    assert segments[0].end == pytest.approx(5.02)  # split the 40ms gap equally
+    assert segments[1].start == segments[0].end
     assert segments[-1].end_reason == "audio_end"
 
 
@@ -1950,3 +1951,120 @@ def test_split_units_ellipsis_soft_breaks_overlong_at_ellipsis():
     out = split_into_units(long, 26, ellipsis_hard=False)
     assert len(out) >= 2
     assert out[0].endswith("…")  # soft-cut landed on the …
+
+
+def test_repeat_filter_preserves_numeric_values():
+    for amount in ("10000円", "５００００円", "12121212円", "1,000,000,000,000円"):
+        assert collapse_repeated_phrases(amount) == amount
+
+
+def test_nearby_genuine_cues_survive_even_with_identical_frame_text():
+    from transcribe_ja_srt_qwen import drop_same_start_piles
+
+    first = anime_vad_only_frame_entry("そう。", 1.0, 1.04)[0]
+    second = anime_vad_only_frame_entry("そう。", 1.04, 4.54)[0]
+    assert [e.text for e in drop_same_start_piles([first, second])] == ["そう。", "そう。"]
+    first = SubtitleEntry(1, 1.04, "先。")
+    second = SubtitleEntry(1.04, 4.54, "後ろの長い文章。")
+    assert drop_same_start_piles([first, second]) == [first, second]
+
+
+def test_qwen_skipped_symbols_preserve_next_sentence_and_its_timing():
+    entries = aligned_entries("前♪。次。", [("前", 0.2, 0.3), ("次", 1, 1.1)])
+    assert [(e.text, e.start) for e in entries] == [("前♪。", 0.2), ("次。", 1)]
+    assert entries[0].end == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize("backend", ["anime", "qwen"])
+def test_only_exclusively_owned_frame_keeps_grid_overrun(backend):
+    raw = _aligned_raw("最後。", [{"text": "最後", "start": 2, "end": 2.04}], backend=backend)
+    chunk = raw["chunks"][0]
+    chunk.update(end=2., keep_hi=2.)
+    args = _shaping_args(text_backend=backend, phrase_max_chars=80, timestamp_mode="aligner_only")
+    assert [e.text for e in entries_from_raw(raw, args)] == ["最後。"]
+    chunk["end"] = 3.0  # Same ownership boundary, but another tile owns its right context.
+    assert entries_from_raw(raw, args) == []
+
+
+def test_quiet_hysteresis_band_keeps_speech_and_padding_does_not_hide_gap():
+    vad = whisperseg_vad.WhisperSegVAD("unused.onnx", threshold=.35)
+    probs = np.r_[np.ones(20), 0, np.full(100, .25), 0, np.ones(20)]
+    spans = vad._probs_to_segments(probs, len(probs) * .02)
+    assert len(spans) == 1
+    assert spans[0].end == pytest.approx(len(probs) * .02)
+    probs = np.r_[np.ones(50), np.zeros(40), np.ones(50)]
+    spans = vad._probs_to_segments(probs, len(probs) * .02)
+    assert len(group_segments(spans, 10, .5)) == 2
+
+
+def test_qwen_oom_and_empty_stepdown_preserve_live_and_replayed_cues(monkeypatch, tmp_path):
+    import torch
+    import transcribe_ja_srt_qwen as asr
+
+    events = []
+    jobs = [ChunkJob(0, 2, 0, 2), ChunkJob(2, 4, 2, 4)]
+
+    class Model:
+        generation_config = types.SimpleNamespace()
+
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            events.append("load")
+            return cls()
+
+        def transcribe(self, *, audio, **kwargs):
+            events.append(len(audio))
+            if len(audio) > 1:
+                raise torch.cuda.OutOfMemoryError("test batch")
+            return [types.SimpleNamespace(text="明日。", language="Japanese",
+                                          time_stamps=types.SimpleNamespace(items=[_RawItem("明日", .1, .6)]))]
+
+    def frame(*_):
+        events.append("frame")
+        return jobs, "whisperseg"
+
+    monkeypatch.setitem(sys.modules, "qwen_asr", types.SimpleNamespace(Qwen3ASRModel=Model))
+    monkeypatch.setattr(asr, "load_full_audio", lambda _: (np.zeros(64000, dtype=np.float32), 16000))
+    monkeypatch.setattr(asr, "build_qwen_jobs", frame)
+    monkeypatch.setattr(asr, "_time_aligned_job", lambda job, items, args: ({"status": "COLLAPSED"}, {}, items))
+    monkeypatch.setattr(asr, "reframe_collapsed_jobs", lambda *args: [])
+    args = asr.build_parser().parse_args([str(tmp_path / "audio.wav"), str(tmp_path / "out.srt"),
+                                          "--batch-size", "2", "--stepdown"])
+    asr.normalize_runtime_args(args)
+    entries, _, raw = transcribe_qwen(args)
+    assert events == ["frame", "load", 2, 1, 1]
+    assert [e.text for e in entries] == ["明日。", "明日。"]
+    assert entries_from_raw(raw, args) == entries
+
+
+def test_qwen_unaligned_suffix_preserves_multiple_sentences_in_source_order():
+    raw = _aligned_raw("前。大丈夫。明日。", [{"text": "前", "start": .1, "end": .3}], backend="qwen")
+    entries = entries_from_raw(raw, _shaping_args(text_backend="qwen", phrase_max_chars=3))
+    assert "".join(entry.text for entry in entries) == "前。大丈夫。明日。"
+    assert all(entry.end > entry.start for entry in entries)
+
+
+def test_vad_only_exact_boundary_starts_in_next_speech_region():
+    items = vad_only_items_for_text("あい", 3, [Interval(0, 1), Interval(2, 3)])
+    assert [(i.start_time, i.end_time) for i in items] == [(0, 1), (2, 3)]
+
+
+def test_split_segment_does_not_include_token_past_duration_budget():
+    from transcribe_ja_srt_qwen import _split_segment
+
+    tokens = [("あ", 0, .5, False), ("い", .6, 1.1, False)]
+    assert _split_segment(tokens, 80, 1) == [[tokens[0]], [tokens[1]]]
+
+
+def test_replay_infers_anime_and_vad_only_from_dump(monkeypatch, tmp_path):
+    import json
+
+    raw = _aligned_raw("前。次。", [], backend="anime")
+    raw["timestamp_mode"] = "vad_only"
+    dump = tmp_path / "raw.json"
+    dump.write_text(json.dumps(raw), encoding="utf-8")
+    output = tmp_path / "out.srt"
+    monkeypatch.setattr(sys, "argv", ["transcribe", "unused.wav", str(output), "--from-raw", str(dump)])
+    transcribe_main()
+    assert output.read_text(encoding="utf-8").count("-->") == 1
+    assert "前。次。" in output.read_text(encoding="utf-8")

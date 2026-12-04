@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from atomic_io import atomic_text_writer
@@ -29,6 +29,7 @@ class SubtitleEntry:
     # True when a forced aligner gave this cue a zero-width span, so start/end
     # are an artefact rather than a real localisation.
     collapsed: bool = False
+    source_frame_id: object | None = field(default=None, compare=False, repr=False)
 
 
 def clamp(value: float, minimum: float, maximum: float) -> float:

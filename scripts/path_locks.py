@@ -1,4 +1,4 @@
-"""Non-blocking, process-lifetime path reservations on Linux and Windows."""
+"""Process-owned path locks on Linux and Windows."""
 from __future__ import annotations
 
 import errno
@@ -18,7 +18,7 @@ def _path_key(path: Path) -> str:
 
 
 @contextmanager
-def _lock_path(path: Path, namespace: str) -> Iterator[None]:
+def _lock_path(path: Path, namespace: str, blocking: bool) -> Iterator[None]:
     # The portable launcher overrides TEMP; using gettempdir() would give a
     # portable GUI and a source CLI separate locks for the exact same output.
     directory = Path.home() / ".cache" / "jp2zh-video-subs" / "locks"
@@ -32,11 +32,11 @@ def _lock_path(path: Path, namespace: str) -> Iterator[None]:
             if os.name == "nt":
                 import msvcrt
 
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
 
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
                 raise PathInUseError(f"Path is already in use by another task: {path}") from exc
@@ -52,10 +52,10 @@ def _lock_path(path: Path, namespace: str) -> Iterator[None]:
 
 
 @contextmanager
-def path_locks(paths: Iterable[Path], *, namespace: str = "pipeline") -> Iterator[None]:
+def path_locks(paths: Iterable[Path], *, namespace: str = "pipeline", blocking: bool = False) -> Iterator[None]:
     """Reserve all paths or release every acquired reservation on failure."""
     unique = {_path_key(path): path for path in paths}
     with ExitStack() as stack:
         for key in sorted(unique):
-            stack.enter_context(_lock_path(unique[key], namespace))
+            stack.enter_context(_lock_path(unique[key], namespace, blocking))
         yield

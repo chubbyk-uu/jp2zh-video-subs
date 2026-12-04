@@ -21,10 +21,7 @@ from make_bilingual_ass import (
 )
 from srt_utils import padded_end, parse_time, srt_time
 from target_languages import TargetLanguage, output_language_suffix
-from video_to_zh_srt import output_path_for, work_dir_for
-
-
-VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".m4v", ".webm"}
+from video_to_zh_srt import VIDEO_EXTENSIONS, output_path_for, work_dir_for
 
 
 @dataclass
@@ -73,7 +70,7 @@ def find_ja_srt(work_dir: Path, stem: str) -> Path | None:
 
 
 def parse_srt(path: Path) -> list[SrtBlock]:
-    content = path.read_text(encoding="utf-8").strip()
+    content = path.read_text(encoding="utf-8-sig").strip()
     if not content:
         return []
 
@@ -148,6 +145,9 @@ def subtitle_paths(
 
 def retime_srt_file(paths: SubtitlePaths, lead_out: float, min_display: float, min_gap: float) -> None:
     blocks = parse_srt(paths.source_zh_srt)
+    source_ends = {(entry.index, entry.start): entry.end for entry in parse_srt(paths.source_ja_srt)}
+    for block in blocks:
+        block.end = source_ends.get((block.index, block.start), block.end)
     paths.retimed_zh_srt.parent.mkdir(parents=True, exist_ok=True)
     content = "\n".join(retime_blocks(blocks, lead_out, min_display, min_gap))
     atomic_write_text(paths.retimed_zh_srt, content + ("\n" if blocks else ""))
@@ -157,7 +157,20 @@ def build_ass(paths: SubtitlePaths, options: argparse.Namespace) -> None:
     zh_entries = make_bilingual_ass.parse_srt(paths.retimed_zh_srt)
     ja_by_index = {entry.index: entry.text for entry in make_bilingual_ass.parse_srt(paths.source_ja_srt)}
     paths.retimed_ass.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(paths.retimed_ass, make_bilingual_ass.build_bilingual_ass(zh_entries, ja_by_index, options))
+    original_ass = paths.source_zh_srt.with_suffix(".ass")
+    genders = {}
+    if original_ass.is_file():
+        styles = {}
+        for line in original_ass.read_text(encoding="utf-8-sig").splitlines():
+            if line.startswith("Dialogue:"):
+                fields = line.split(",", 4)
+                if len(fields) == 5:
+                    start, style = fields[1], fields[3]
+                    styles[start] = style if start not in styles else None
+        for entry in zh_entries:
+            style = styles.get(make_bilingual_ass.ass_time(entry.start))
+            genders[entry.index] = {"TL_M": "M", "TL_F": "F"}.get(style)
+    atomic_write_text(paths.retimed_ass, make_bilingual_ass.build_bilingual_ass(zh_entries, ja_by_index, options, genders))
 
 
 def process_video(

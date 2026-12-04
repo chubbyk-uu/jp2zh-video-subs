@@ -116,15 +116,7 @@ class ECAPA_gender(nn.Module):
         self.fc7 = nn.Linear(192, 2)
         self.pred2gender = {0: "male", 1: "female"}
 
-    def logtorchfbank(self, x: torch.Tensor) -> torch.Tensor:
-        # Preemphasis
-        flipped_filter = torch.FloatTensor([-0.97, 1.0]).unsqueeze(0).unsqueeze(0).to(x.device)
-        x = x.unsqueeze(1)
-        x = F.pad(x, (1, 0), "reflect")
-        x = F.conv1d(x, flipped_filter).squeeze(1)
-
-        # Melspectrogram
-        x = torchaudio.transforms.MelSpectrogram(
+        self.mel = torchaudio.transforms.MelSpectrogram(
             sample_rate=16000,
             n_fft=512,
             win_length=400,
@@ -133,7 +125,21 @@ class ECAPA_gender(nn.Module):
             f_max=7600,
             window_fn=torch.hamming_window,
             n_mels=80,
-        ).to(x.device)(x) + 1e-6
+        )
+
+        # These are derived frontend constants, absent from the pretrained weights.
+        self.mel.spectrogram.register_buffer("window", self.mel.spectrogram.window, persistent=False)
+        self.mel.mel_scale.register_buffer("fb", self.mel.mel_scale.fb, persistent=False)
+        self.register_buffer("preemphasis", torch.tensor([[[-0.97, 1.0]]]), persistent=False)
+
+    def logtorchfbank(self, x: torch.Tensor) -> torch.Tensor:
+        # Preemphasis
+        x = x.unsqueeze(1)
+        x = F.pad(x, (1, 0), "reflect")
+        x = F.conv1d(x, self.preemphasis).squeeze(1)
+
+        # Melspectrogram
+        x = self.mel(x) + 1e-6
 
         # Log and normalize
         x = x.log()

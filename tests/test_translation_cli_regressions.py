@@ -146,3 +146,33 @@ def test_real_model_exception_preserves_previous_output(monkeypatch, tmp_path, b
                        ["你好。"], *(("--batch-size", "1") if backend == "galtransl" else ()))
     assert output.read_text(encoding="utf-8") == "previous output"
     assert not list(tmp_path.glob("*.part"))
+
+
+@pytest.mark.parametrize("backend", ["galtransl", "sakura"])
+def test_empty_retry_preserves_the_candidate_for_review(monkeypatch, tmp_path, backend):
+    source = "ミクに会った。"
+    initial = "见到了ミク。"
+    entries, output = run_translator(monkeypatch, tmp_path, backend, [source], [initial, "", ""])
+    assert entries[0].text == initial
+    review = json.loads(output.with_suffix(".review.json").read_text(encoding="utf-8"))
+    assert review["cues"][0]["candidate"] == initial
+
+
+@pytest.mark.parametrize("backend", ["galtransl", "sakura", "sugoi"])
+def test_context_overflow_marks_one_cue_and_keeps_following_cues(monkeypatch, tmp_path, backend):
+    from translation_llm import TranslationContextOverflow
+
+    original = Completions.create_chat_completion
+    def limited(self, **kwargs):
+        if "長" * 512 in kwargs["messages"][-1]["content"]:
+            raise TranslationContextOverflow
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(Completions, "create_chat_completion", limited)
+    responses = ["[001] Hello.", "[001] Goodbye."] if backend == "sugoi" else ["你好。", "再见。"]
+    extra = ["--batch-size", "3"] if backend != "sakura" else []
+    entries, output = run_translator(monkeypatch, tmp_path, backend, ["こんにちは。", "長" * 512, "さようなら。"],
+                                    responses, *extra)
+    assert len(entries) == 3
+    review = json.loads(output.with_suffix(".review.json").read_text(encoding="utf-8"))
+    assert [cue["id"] for cue in review["cues"]] == ["2"]

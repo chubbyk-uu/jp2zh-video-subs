@@ -49,22 +49,28 @@ download https://opensource.org/license/mit "$model_licenses/MIT.html"
 download https://www.apache.org/licenses/LICENSE-2.0.txt "$model_licenses/Apache-2.0.txt"
 download https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode.txt \
     "$model_licenses/CC-BY-NC-SA-4.0.txt"
-download https://huggingface.co/litagin/anime-whisper/raw/main/README.md \
-    "$model_licenses/anime-whisper-README.md"
-download https://huggingface.co/TransWithAI/Whisper-Vad-EncDec-ASMR-onnx/raw/main/README.md \
-    "$model_licenses/whisperseg-README.md"
-download https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B/raw/main/README.md \
-    "$model_licenses/qwen-forced-aligner-README.md"
-download https://huggingface.co/SakuraLLM/Sakura-GalTransl-7B-v3.7/raw/main/README.md \
-    "$model_licenses/sakura-galtransl-README.md"
-download https://huggingface.co/Qwen/Qwen3-ASR-1.7B/raw/main/README.md \
-    "$model_licenses/qwen-asr-README.md"
-download https://huggingface.co/SakuraLLM/Sakura-14B-Qwen2.5-v1.0-GGUF/raw/main/README.md \
-    "$model_licenses/sakura-14b-README.md"
-download https://huggingface.co/sugoitoolkit/Sugoi-14B-Ultra-GGUF/raw/main/README.md \
-    "$model_licenses/sugoi-14b-ultra-README.md"
-download https://huggingface.co/JaesungHuh/voice-gender-classifier/raw/main/README.md \
-    "$model_licenses/voice-gender-classifier-README.md"
+source_root="$(realpath "$(dirname "$0")/../..")"
+model_cards="$(python3 - "$source_root/scripts" <<'PYTHON'
+import sys
+sys.path.insert(0, sys.argv[1])
+from model_catalog import MODEL_DOWNLOAD_SPECS
+
+names = {
+    "galtransl-7b": "sakura-galtransl",
+    "qwen-asr-1.7b": "qwen-asr",
+    "sugoi-14b": "sugoi-14b-ultra",
+    "speaker-gender": "voice-gender-classifier",
+}
+for spec in MODEL_DOWNLOAD_SPECS:
+    if not spec.revision:
+        raise SystemExit(f"Model {spec.key} has no pinned revision")
+    name = names.get(spec.key, spec.key)
+    print(f"https://huggingface.co/{spec.repo_id}/raw/{spec.revision}/README.md {name}-README.md")
+PYTHON
+)"
+while read -r url filename; do
+    download "$url" "$model_licenses/$filename"
+done <<< "$model_cards"
 install -m 0644 \
     "$(dirname "$0")/MODEL_LICENSE_STATUS.txt" \
     "$model_licenses/MODEL_LICENSE_STATUS.txt"

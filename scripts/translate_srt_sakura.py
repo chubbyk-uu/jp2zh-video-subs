@@ -8,7 +8,7 @@ from portable_runtime import prepare_llama_cuda_dependencies, project_root
 
 prepare_llama_cuda_dependencies(Path(__file__))
 
-from llama_cpp import Llama
+from translation_llm import TranslationContextOverflow, TranslationLlama as Llama, translate_chat
 
 from cli_config import add_dataclass_arguments, config_from_namespace
 from pipeline_configs import (
@@ -85,16 +85,15 @@ def translate_one(
     # Short fillers translate better standalone than swayed by a prior turn.
     if history is None or is_context_sensitive_short_text(text):
         history = []
-    result = llm.create_chat_completion(
-        messages=build_messages(text, history, glossary),
-        max_tokens=512,
-        temperature=temperature,
-        top_p=0.3,
-        top_k=40,
-        repeat_penalty=1.0,
-        frequency_penalty=frequency_penalty,
-    )
-    return clean_translation(result["choices"][0]["message"]["content"])
+    try:
+        raw = translate_chat(
+            llm, lambda turns: build_messages(text, turns, glossary), history,
+            max_tokens=512, temperature=temperature, top_p=0.3,
+            top_k=40, repeat_penalty=1.0, frequency_penalty=frequency_penalty,
+        )
+    except TranslationContextOverflow:
+        return ""
+    return clean_translation(raw)
 
 
 def translate_with_retry(
@@ -106,14 +105,18 @@ def translate_with_retry(
     translated = translate_one(llm, text, history, glossary)
     # Official guidance: on degeneration (looping/runaway) raise frequency_penalty.
     if looks_degenerate(text, translated):
-        translated = translate_one(llm, text, history, glossary, frequency_penalty=0.2)
+        retried = translate_one(llm, text, history, glossary, frequency_penalty=0.2)
+        if retried and not looks_degenerate(text, retried):
+            translated = retried
     # Kana leak safety: retry standalone with a penalty; if kana still survives the
     # deterministic retry, nudge the sampling once (temperature) to escape an echo.
     if KANA_RE.search(translated):
-        translated = translate_one(llm, text, [], glossary, frequency_penalty=0.2)
+        retried = translate_one(llm, text, [], glossary, frequency_penalty=0.2)
+        if retried and not KANA_RE.search(retried) and not looks_degenerate(text, retried):
+            translated = retried
     if KANA_RE.search(translated):
         retried = translate_one(llm, text, [], glossary, frequency_penalty=0.3, temperature=0.7)
-        if retried and not KANA_RE.search(retried):
+        if retried and not KANA_RE.search(retried) and not looks_degenerate(text, retried):
             translated = retried
     # Glossary violation: retry standalone. The per-line dictionary already narrows to
     # the matched term; dropping history removes competing context.
@@ -136,6 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--n-gpu-layers", type=int, default=-1)
+    parser.add_argument("--flash-attn", action="store_true", help="Enable llama.cpp flash attention")
+    parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--terms-report", type=Path)
     parser.add_argument("--no-glossary", action="store_true")
     parser.add_argument("--no-terms-report", action="store_true")
@@ -161,6 +166,8 @@ def main() -> None:
     llm = Llama(
         model_path=str(args.model_path),
         n_ctx=4096,
+        seed=args.seed,
+        flash_attn=args.flash_attn,
         n_gpu_layers=args.n_gpu_layers,
         verbose=False,
     )

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import argparse
 import re
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from atomic_io import atomic_write_text
@@ -50,7 +51,7 @@ class AssEntry:
 
 
 def parse_srt(path: Path) -> list[AssEntry]:
-    blocks = re.split(r"\n\s*\n", path.read_text(encoding="utf-8").strip())
+    blocks = re.split(r"\n\s*\n", path.read_text(encoding="utf-8-sig").strip())
     entries: list[AssEntry] = []
     for block in blocks:
         lines = block.splitlines()
@@ -74,7 +75,7 @@ def ass_time(seconds: float) -> str:
 
 
 def escape_ass_text(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("{", "(").replace("}", ")").replace("\n", "\\N")
+    return re.sub(r"\\(?=[Nnh])", lambda _: "\\{}", text.replace("{", "(").replace("}", ")")).replace("\n", "\\N")
 
 
 def build_header(options: argparse.Namespace) -> str:
@@ -96,7 +97,7 @@ def build_header(options: argparse.Namespace) -> str:
             "ScriptType: v4.00+",
             f"PlayResX: {options.play_res_x}",
             f"PlayResY: {options.play_res_y}",
-            "WrapStyle: 2",
+            "WrapStyle: 0",
             "ScaledBorderAndShadow: yes",
             "",
             "[V4+ Styles]",
@@ -127,6 +128,29 @@ def build_dialogue(entry: AssEntry, ja_text: str, style: str = "TL") -> str:
     return f"Dialogue: 0,{ass_time(entry.start)},{ass_time(entry.end)},{style},,0,0,0,,{body}"
 
 
+def wrap_ass_line(text: str, width: int, font_size: int) -> str:
+    """Provide breaks for CJK renderers without Unicode line breaking."""
+    budget = max(2, 2 * (width - 40) // font_size)
+    lines = []
+    for line in text.split("\n"):
+        start = used = 0
+        last_break = 0
+        for i, char in enumerate(line):
+            cells = 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+            if used + cells > budget and i > start:
+                end = last_break if last_break > start else i
+                if char not in "。，！？、」』”）" or end < i:
+                    lines.append(line[start:end].rstrip())
+                    start = end
+                    used = sum(2 if unicodedata.east_asian_width(c) in {"W", "F"} else 1 for c in line[end:i])
+            used += cells
+            if char.isspace() or char in "。，！？、」』”）":
+                if i + 1 == len(line) or line[i + 1] not in "」』”）":
+                    last_break = i + 1
+        lines.append(line[start:].lstrip())
+    return "\n".join(lines)
+
+
 def build_bilingual_ass(
     zh_entries: list[AssEntry],
     ja_by_index: dict[str, str],
@@ -137,7 +161,9 @@ def build_bilingual_ass(
     lines = [build_header(options)]
     for entry in zh_entries:
         style = style_for_gender(genders.get(entry.index))
-        lines.append(build_dialogue(entry, ja_by_index.get(entry.index, ""), style))
+        top = wrap_ass_line(entry.text, options.play_res_x, options.zh_font_size)
+        bottom = wrap_ass_line(ja_by_index.get(entry.index, ""), options.play_res_x, options.ja_font_size)
+        lines.append(build_dialogue(replace(entry, text=top), bottom, style))
     return "\n".join(lines) + "\n"
 
 
@@ -153,31 +179,31 @@ def gender_probabilities(
     entries: list[AssEntry], audio_path: Path, model_dir: Path, min_seconds: float = MIN_GENDER_SECONDS
 ) -> dict[str, tuple[float, float]]:
     """(male_prob, female_prob) per cue from the ECAPA classifier; missing = too-short cue."""
-    import numpy as np
+    from math import gcd
+
     import soundfile as sf
     import torch
     import torch.nn.functional as F
+    from scipy.signal import resample_poly
 
     from ecapa_gender import ECAPA_gender
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = ECAPA_gender.from_local(model_dir).to(device).eval()
-
-    audio, sr = sf.read(str(audio_path))
-    if audio.ndim > 1:
-        audio = audio.mean(axis=1)
-    audio = np.asarray(audio, dtype="float32")
-    total = audio.shape[0]
-    min_samples = int(min_seconds * sr)
-
     out: dict[str, tuple[float, float]] = {}
-    with torch.no_grad():
+    with sf.SoundFile(str(audio_path)) as audio, torch.inference_mode():
+        sr = audio.samplerate
+        factor = gcd(sr, 16000)
         for entry in entries:
-            lo = max(0, int(entry.start * sr))
-            hi = min(total, int(entry.end * sr))
-            if hi - lo < min_samples:
+            lo = max(0, round(entry.start * sr))
+            hi = min(len(audio), round(entry.end * sr))
+            if hi - lo < min_seconds * sr:
                 continue
-            seg = torch.from_numpy(audio[lo:hi]).unsqueeze(0).to(device)
+            audio.seek(lo)
+            samples = audio.read(hi - lo, dtype="float32", always_2d=True).mean(axis=1)
+            if sr != 16000:
+                samples = resample_poly(samples, 16000 // factor, sr // factor)
+            seg = torch.from_numpy(samples).unsqueeze(0).to(device)
             prob = F.softmax(model(seg), dim=1)[0]
             out[entry.index] = (float(prob[0]), float(prob[1]))
     return out
@@ -216,16 +242,19 @@ def main() -> None:
     )
 
     zh_entries = parse_srt(args.target_srt)
-    ja_by_index = {entry.index: entry.text for entry in parse_srt(args.ja_srt)}
+    ja_entries = parse_srt(args.ja_srt)
+    ja_by_index = {entry.index: entry.text for entry in ja_entries}
 
     genders: dict[str, str | None] | None = None
     if args.audio and args.colour_by_speaker:
-        if not args.gender_model.exists():
+        if not args.audio.is_file():
+            print(f"Speaker colouring skipped: audio not found at {args.audio}")
+        elif not (args.gender_model / "model.safetensors").is_file():
             # Don't fail the build (or the batch pipeline) just because the optional
             # gender model is absent; emit a plain (uncoloured) ASS instead.
             print(f"Speaker colouring skipped: gender model not found at {args.gender_model}")
         else:
-            genders = detect_genders(zh_entries, args.audio, args.gender_model, args.gender_confidence)
+            genders = detect_genders(ja_entries, args.audio, args.gender_model, args.gender_confidence)
             coloured = sum(1 for g in genders.values() if g)
             male = sum(1 for g in genders.values() if g == "M")
             print(

@@ -21,6 +21,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from srt_utils import Interval, merge_intervals
+
 # --- 检测阈值（V2：span + 分布，照搬 WhisperJAV 原值）---
 _MIN_CHAR_COUNT_FOR_ASSESSMENT = 10   # 低于此字符数不足以判断
 _COVERAGE_RATIO_THRESHOLD = 0.05      # 词跨度 < 场景 5% = 塌缩
@@ -55,9 +57,10 @@ def items_to_words(items) -> List[Dict[str, Any]]:
     for it in items or []:
         s = getattr(it, "start_time", None)
         e = getattr(it, "end_time", None)
-        if s is None or e is None:
+        text = str(getattr(it, "text", "") or "").strip()
+        if s is None or e is None or not text:
             continue
-        words.append({"word": str(getattr(it, "text", "")), "start": float(s), "end": float(e)})
+        words.append({"word": text, "start": float(s), "end": float(e)})
     return words
 
 
@@ -96,8 +99,6 @@ def assess_alignment_quality(
     result["word_count"] = word_count
     result["char_count"] = char_count
 
-    if char_count <= _MIN_CHAR_COUNT_FOR_ASSESSMENT:
-        return result
 
     first_start = words[0].get("start", 0.0)
     last_end = words[-1].get("end", 0.0)
@@ -122,6 +123,11 @@ def assess_alignment_quality(
         "degenerate_count": degenerate_count,
         "degenerate_ratio": degenerate_ratio,
     })
+
+    if char_count <= _MIN_CHAR_COUNT_FOR_ASSESSMENT:
+        if char_count and word_span_sec <= 0.001 and degenerate_count == word_count:
+            result.update(status="COLLAPSED", triggers=["span", "degenerate"])
+        return result
 
     collapsed = False
     triggers: List[str] = []
@@ -160,13 +166,17 @@ def redistribute_collapsed_words(
 
     有 speech_regions 走 VAD-guided（跳静音），否则从 anchor 按会话速率摊分。
     """
-    if not words:
+    words = [word for word in words if word.get("word", "").strip()]
+    if not words or scene_duration_sec <= 0:
         return []
-    total_chars = sum(len(w.get("word", "")) for w in words)
-    if total_chars == 0:
-        total_chars = len(words)
-    if speech_regions:
-        return _distribute_words_across_regions(words, speech_regions, total_chars)
+    total_chars = sum(len(word["word"]) for word in words)
+    regions = merge_intervals([
+        Interval(max(0.0, start), min(scene_duration_sec, end))
+        for start, end in speech_regions or ()
+        if min(scene_duration_sec, end) > max(0.0, start)
+    ])
+    if regions:
+        return _distribute_words_across_regions(words, [(iv.start, iv.end) for iv in regions], total_chars)
     return _distribute_words_from_anchor(words, scene_duration_sec, total_chars)
 
 
@@ -176,13 +186,8 @@ def _distribute_words_across_regions(
     total_chars: int,
 ) -> List[Dict[str, Any]]:
     """Strategy C：按字符数比例摊到 VAD 语音时间轴，跳过静音间隙。"""
-    regions = sorted([(s, e) for s, e in speech_regions if e > s], key=lambda r: r[0])
-    if not regions:
-        scene_end = max(w.get("end", 0.0) for w in words) if words else 0.0
-        return _distribute_words_from_anchor(words, scene_end, total_chars)
+    regions = speech_regions
     total_speech = sum(e - s for s, e in regions)
-    if total_speech <= 0:
-        return _distribute_words_from_anchor(words, regions[-1][1], total_chars)
 
     out: List[Dict[str, Any]] = []
     cum = 0
@@ -190,11 +195,9 @@ def _distribute_words_across_regions(
         wc = len(w.get("word", "")) or 1
         ts = (cum / total_chars) * total_speech
         te = ((cum + wc) / total_chars) * total_speech
-        rs = _timeline_to_real(ts, regions)
+        rs = _timeline_to_real(ts, regions, right=True)
         re_ = _timeline_to_real(te, regions)
-        if re_ <= rs:
-            re_ = rs + 0.02
-        out.append({"word": w.get("word", ""), "start": round(rs, 3), "end": round(re_, 3)})
+        out.append({"word": w.get("word", ""), "start": rs, "end": re_})
         cum += wc
     return out
 
@@ -207,7 +210,7 @@ def _distribute_words_from_anchor(
     """Strategy B：无 VAD 数据时，从 anchor（首词 start）按会话速率摊分。"""
     if not words:
         return []
-    anchor = words[0].get("start", 0.0)
+    anchor = min(scene_duration_sec, max(0.0, words[0].get("start", 0.0)))
     estimated = total_chars / _TARGET_CPS
     start = anchor
     end = start + estimated
@@ -226,21 +229,19 @@ def _distribute_words_from_anchor(
         wc = len(w.get("word", "")) or 1
         ws = start + (cum / total_chars) * span
         we = start + ((cum + wc) / total_chars) * span
-        if we <= ws:
-            we = ws + 0.02
-        out.append({"word": w.get("word", ""), "start": round(ws, 3), "end": round(we, 3)})
+        out.append({"word": w.get("word", ""), "start": ws, "end": min(we, scene_duration_sec)})
         cum += wc
     return out
 
 
-def _timeline_to_real(timeline_pos: float, regions: List[Tuple[float, float]]) -> float:
+def _timeline_to_real(timeline_pos: float, regions: List[Tuple[float, float]], *, right: bool = False) -> float:
     """把压缩语音时间轴上的位置映射回真实时间（跳过 region 间静音）。"""
     cum = 0.0
     for rs, re_ in regions:
         dur = re_ - rs
         if dur <= 0:
             continue
-        if cum + dur >= timeline_pos:
+        if timeline_pos < cum + dur or (not right and timeline_pos == cum + dur):
             return rs + (timeline_pos - cum)
         cum += dur
     return regions[-1][1] if regions else 0.0

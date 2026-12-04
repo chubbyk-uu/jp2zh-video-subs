@@ -1,6 +1,7 @@
 """QProcess controller bridging the GUI queue to the existing pipeline CLI."""
 from __future__ import annotations
 
+import codecs
 import json
 import shutil
 import sys
@@ -37,6 +38,7 @@ class PipelineController(QObject):
         self.current_task: GuiTask | None = None
         self.event_path: Path | None = None
         self.cancel_path: Path | None = None
+        self._log_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._event_offset = 0
         self._event_buffer = b""
         self._stop_after_current = False
@@ -47,7 +49,7 @@ class PipelineController(QObject):
 
     @property
     def is_running(self) -> bool:
-        return self.process is not None and self.process.state() != QProcess.ProcessState.NotRunning
+        return self._runtime_dir is not None
 
     def start(self, tasks: list[GuiTask], config: GuiConfig) -> None:
         if self.is_running:
@@ -60,15 +62,18 @@ class PipelineController(QObject):
         self.tasks = tasks
         self.config = config
         self._stop_after_current = False
-        self._runtime_dir = config.work_dir / ".gui" / uuid4().hex
-        self._runtime_dir.mkdir(parents=True, exist_ok=True)
+        runtime_dir = config.work_dir / ".gui" / uuid4().hex
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        self._runtime_dir = runtime_dir
         self.running_changed.emit(True)
         self._start_next_task()
 
     def cancel(self) -> None:
-        if not self.is_running or self.cancel_path is None:
+        if not self.is_running:
             return
         self._stop_after_current = True
+        if self.current_task is None or self.cancel_path is None:
+            return
         try:
             self.cancel_path.parent.mkdir(parents=True, exist_ok=True)
             self.cancel_path.touch(exist_ok=True)
@@ -98,6 +103,14 @@ class PipelineController(QObject):
         task.review_count = 0
         task.detail_key = ""
         task.detail_args.clear()
+        try:
+            self._start_task(task)
+        except (OSError, ValueError, RuntimeError) as exc:
+            task.error = str(exc)
+            self._process_error(QProcess.ProcessError.FailedToStart)
+
+    def _start_task(self, task: GuiTask) -> None:
+        self._log_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.event_path = self._runtime_dir / f"{task.task_id}.events.jsonl"
         self.cancel_path = self._runtime_dir / f"{task.task_id}.cancel.requested"
         self.event_path.unlink(missing_ok=True)
@@ -131,9 +144,9 @@ class PipelineController(QObject):
             return
         data = bytes(self.process.readAllStandardOutput())
         if data:
-            self.log_received.emit(data.decode("utf-8", errors="replace"))
+            self.log_received.emit(self._log_decoder.decode(data))
 
-    def _read_events(self) -> None:
+    def _read_events(self, final: bool = False) -> None:
         if self.event_path is None or not self.event_path.exists():
             return
         try:
@@ -143,10 +156,8 @@ class PipelineController(QObject):
                 self._event_offset = handle.tell()
         except OSError:
             return
-        if not data:
-            return
         chunks = (self._event_buffer + data).split(b"\n")
-        self._event_buffer = chunks.pop()
+        self._event_buffer = b"" if final else chunks.pop()
         for raw_line in chunks:
             if not raw_line:
                 continue
@@ -208,7 +219,10 @@ class PipelineController(QObject):
 
     def _process_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
         self._read_process_output()
-        self._read_events()
+        tail = self._log_decoder.decode(b"", final=True)
+        if tail:
+            self.log_received.emit(tail)
+        self._read_events(final=True)
         self._event_timer.stop()
         task = self.current_task
         if task is not None:

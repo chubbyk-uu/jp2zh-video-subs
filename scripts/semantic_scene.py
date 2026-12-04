@@ -13,8 +13,6 @@ detect_scenes(audio, sr, ...) -> List[(start, end)]，全覆盖、无缺口、�
 """
 from __future__ import annotations
 
-import os
-from pathlib import Path
 from typing import List, Tuple
 
 import numpy as np
@@ -26,11 +24,24 @@ _FPS = 31
 _RMS_IDX = 26  # 特征行顺序: mfcc0:13, delta13:26, rms26, zcr27, contrast28:35, chroma_std35
 
 
-def _extract_features(audio: np.ndarray, sr: int, chunk_dur: int = 60) -> Tuple[np.ndarray, np.ndarray]:
-    """分块(默认60s)提取 36 维声学特征,拼成 (36, frames) 与 frame 时间戳。"""
-    os.environ.setdefault("NUMBA_CACHE_DIR", str(Path("/tmp") / "numba_cache"))
+def _block_features(y: np.ndarray, sr: int) -> np.ndarray:
     import librosa
 
+    magnitude = np.abs(librosa.stft(y))
+    power = magnitude ** 2
+    mel = librosa.feature.melspectrogram(S=power, sr=sr)
+    mfcc = librosa.feature.mfcc(S=librosa.power_to_db(mel), n_mfcc=_N_MFCC)
+    delta = librosa.feature.delta(mfcc)
+    rms = librosa.feature.rms(y=y)
+    zcr = librosa.feature.zero_crossing_rate(y=y)
+    contrast = librosa.feature.spectral_contrast(S=magnitude, sr=sr)
+    chroma = librosa.feature.chroma_stft(S=power, sr=sr)
+    chroma_std = np.std(chroma, axis=0, keepdims=True)
+    return np.vstack([mfcc, delta, rms, zcr, contrast, chroma_std])
+
+
+def _extract_features(audio: np.ndarray, sr: int, chunk_dur: int = 60) -> Tuple[np.ndarray, np.ndarray]:
+    """分块(默认60s)提取 36 维声学特征,拼成 (36, frames) 与 frame 时间戳。"""
     block = int(chunk_dur * sr)
     min_samples = _HOP * 10
     feats: List[np.ndarray] = []
@@ -40,14 +51,7 @@ def _extract_features(audio: np.ndarray, sr: int, chunk_dur: int = 60) -> Tuple[
         real_samples = len(y)
         if len(y) < min_samples:
             y = np.pad(y, (0, min_samples - len(y)), mode="constant")
-        mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=_N_MFCC)
-        delta = librosa.feature.delta(mfcc)
-        rms = librosa.feature.rms(y=y)
-        zcr = librosa.feature.zero_crossing_rate(y=y)
-        contrast = librosa.feature.spectral_contrast(y=y, sr=sr)
-        chroma = librosa.feature.chroma_stft(y=y, sr=sr)
-        chroma_std = np.std(chroma, axis=0, keepdims=True)
-        features = np.vstack([mfcc, delta, rms, zcr, contrast, chroma_std])
+        features = _block_features(y, sr)
         # Each centered STFT includes its block's endpoint. Do not count that
         # endpoint twice or treat short-tail padding as real audio. Build times
         # from the actual block offset, never the concatenated frame count.
@@ -205,8 +209,14 @@ def detect_scenes(
     if len(X) < 2:
         return [(0.0, round(duration, 3))]
     xs = StandardScaler().fit_transform(X)
+    # Keep the existing clustering for small inputs. Bound the quadratic
+    # distance allocation on long recordings by linking temporal neighbours.
+    connectivity = None
+    if len(xs) * (len(xs) - 1) * 4 > 256 * 1024**2:
+        from scipy.sparse import diags
+        connectivity = diags([1, 1], [-1, 1], shape=(len(xs), len(xs)), format="csr")
     labels = AgglomerativeClustering(
-        n_clusters=None, distance_threshold=clustering_threshold, linkage="ward"
+        n_clusters=None, distance_threshold=clustering_threshold, linkage="ward", connectivity=connectivity
     ).fit_predict(xs)
 
     boundaries = [0.0]
@@ -219,4 +229,15 @@ def detect_scenes(
     segs = _smart_merge(boundaries, features, times, min_dur, max_dur)
     segs = _forced_cleanup(segs, min_dur)
     segs = _ensure_coverage(segs, duration)
-    return [(round(s["start"], 3), round(s["end"], 3)) for s in segs]
+    scenes = []
+    for seg in segs:
+        start, end = seg["start"], seg["end"]
+        while max_dur > 0 and end - start > max_dur:
+            target = start + (end - start) / np.ceil((end - start) / max_dur)
+            lo, hi = np.searchsorted(times, [max(start + max_dur / 4, target - snap_window),
+                                              min(start + max_dur, target + snap_window)])
+            cut = times[lo + np.argmin(features[_RMS_IDX, lo:hi])] if hi > lo else target
+            scenes.append((round(start, 3), round(cut, 3)))
+            start = cut
+        scenes.append((round(start, 3), round(end, 3)))
+    return scenes

@@ -9,15 +9,16 @@ set "HF_HUB_OFFLINE=1"
 set "TRANSFORMERS_OFFLINE=1"
 set "HF_HOME=%JP2ZH_PORTABLE_ROOT%\cache\huggingface"
 set "HF_HUB_CACHE=%JP2ZH_PORTABLE_ROOT%\cache\huggingface\hub"
-set "TRANSFORMERS_CACHE=%JP2ZH_PORTABLE_ROOT%\cache\huggingface\transformers"
 set "NUMBA_CACHE_DIR=%JP2ZH_PORTABLE_ROOT%\cache\numba"
 set "TORCH_HOME=%JP2ZH_PORTABLE_ROOT%\cache\torch"
 set "TEMP=%JP2ZH_PORTABLE_ROOT%\cache\temp"
+if not exist "%TEMP%\." mkdir "%TEMP%"
+if not exist "%TEMP%\." exit /b 2
 set "TMP=%TEMP%"
 set "PATH=%JP2ZH_PORTABLE_ROOT%\bin;%JP2ZH_PORTABLE_ROOT%\runtime;%JP2ZH_PORTABLE_ROOT%\runtime\Scripts;%JP2ZH_PORTABLE_ROOT%\runtime\Lib\site-packages\torch\lib;%SystemRoot%\System32;%SystemRoot%"
 
 if not exist "%JP2ZH_PORTABLE_ROOT%\runtime\python.exe" (
     echo Portable Python runtime is missing:
-    echo %JP2ZH_PORTABLE_ROOT%\runtime\python.exe
+    echo "%JP2ZH_PORTABLE_ROOT%\runtime\python.exe"
     exit /b 2
 )

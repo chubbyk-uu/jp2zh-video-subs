@@ -5,7 +5,7 @@ if errorlevel 1 goto runtime_error
 
 if not exist "%JP2ZH_PORTABLE_ROOT%\app\scripts\run_gui.py" (
     echo Application files are missing:
-    echo %JP2ZH_PORTABLE_ROOT%\app\scripts\run_gui.py
+    echo "%JP2ZH_PORTABLE_ROOT%\app\scripts\run_gui.py"
     pause
     exit /b 3
 )

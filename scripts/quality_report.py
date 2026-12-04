@@ -13,6 +13,7 @@ from pathlib import Path
 
 from cli_config import add_dataclass_arguments, config_from_namespace
 from evaluation_core import compare_subtitles, full_span_gaps, load_subtitles
+from path_locks import path_locks
 from pipeline_configs import (
     QualityReportConfig,
     raise_for_config_issues,
@@ -136,7 +137,7 @@ def load_json(path: Path | None) -> dict:
     if path is None or not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError:
         return {}
     return data if isinstance(data, dict) else {}
@@ -301,7 +302,7 @@ def audio_duration(path: Path | None) -> float | None:
     try:
         with wave.open(str(path), "rb") as audio:
             return audio.getnframes() / audio.getframerate()
-    except (OSError, wave.Error, EOFError):
+    except (OSError, wave.Error, EOFError, ZeroDivisionError):
         try:
             result = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                                      "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
@@ -563,9 +564,13 @@ def build_report(args: argparse.Namespace, metrics: dict | None = None) -> str:
             lines.append(f"clip_audio_total_min: {clip_seconds / 60.0:.1f}")
             if model_seconds > 0:
                 lines.append(f"model_batch_time_total_min_approx: {model_seconds / 60.0:.1f}")
-        if "elapsed_seconds" in qwen_metadata:
-            lines.append(f"elapsed_min: {float(qwen_metadata['elapsed_seconds']) / 60.0:.1f}")
-            metrics["asr_elapsed_min"] = round(float(qwen_metadata["elapsed_seconds"]) / 60.0, 1)
+        try:
+            elapsed = float(qwen_metadata.get("elapsed_seconds"))
+        except (TypeError, ValueError, OverflowError):
+            elapsed = -1
+        if math.isfinite(elapsed) and elapsed >= 0:
+            lines.append(f"elapsed_min: {elapsed / 60.0:.1f}")
+            metrics["asr_elapsed_min"] = round(elapsed / 60.0, 1)
         lines.append(f"entries_after_postprocess: {qwen_metadata.get('entries', 'n/a')}")
         lines.append("")
 
@@ -625,8 +630,9 @@ def main() -> None:
             "label": label,
             **metrics,
         }
-        args.metrics_jsonl.parent.mkdir(parents=True, exist_ok=True)
-        with args.metrics_jsonl.open("a", encoding="utf-8") as file:
+        metrics_path = args.metrics_jsonl.resolve()
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        with path_locks([metrics_path], namespace="metrics", blocking=True), metrics_path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(record, ensure_ascii=False) + "\n")
         print(f"Metrics appended: {args.metrics_jsonl}")
 

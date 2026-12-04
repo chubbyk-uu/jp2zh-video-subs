@@ -20,7 +20,7 @@ In newer builds, first double-click jp2zh-subtitle-tool.exe and then click **Man
 beside the model-status message:
 
 - Click **Select current configuration**, confirm the download source, and click
-  **Start download**.
+  **Download selected**.
 - Checked models download sequentially in display order. Cancelling keeps partial files so the
   next attempt can resume.
 - Installed models can be selected for re-download. Deleting a model always requires a second

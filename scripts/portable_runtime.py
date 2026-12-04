@@ -49,6 +49,9 @@ def single_instance_lock_path(anchor: Path | None = None) -> Path:
     config_path = portable_config_path(anchor)
     if config_path is not None:
         return config_path.with_name("jp2zh-video-subs.lock")
+    if os.name == "posix":
+        directory = Path(os.environ.get("XDG_RUNTIME_DIR") or Path.home() / ".cache" / "jp2zh-video-subs")
+        return directory / "jp2zh-video-subs-gui.lock"
     return Path(tempfile.gettempdir()) / "jp2zh-video-subs-gui.lock"
 
 

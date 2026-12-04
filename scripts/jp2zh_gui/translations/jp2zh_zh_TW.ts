@@ -837,6 +837,10 @@ Do not reuse completed stages after changing models or key settings</source>
         <translation>參數錯误</translation>
     </message>
     <message>
+        <source>Select an output directory and a work directory.</source>
+        <translation>請選擇輸出目錄和工作目錄。</translation>
+    </message>
+    <message>
         <location filename="../window.py" line="1224"/>
         <source>Models incomplete</source>
         <translation>模型不完整</translation>

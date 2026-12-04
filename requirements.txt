@@ -8,11 +8,13 @@
 # semantic-scene path by upgrading NumPy beyond Numba's supported range.
 numpy>=1.22,<2.5
 qwen-asr==0.0.6
+transformers==4.57.6
 
 # --- Default anime ASR backend: WhisperSeg ONNX weak-speech VAD ---
 # whisperseg_vad.py imports onnxruntime directly and is NOT pulled in by qwen-asr.
 # GPU wheel matches the CUDA anime default; on a CPU-only host use `onnxruntime` instead.
 # scikit-learn / scipy (semantic scene clustering) arrive transitively via librosa.
+# Source runtime pin. The Windows portable build has a separately validated CUDA wheel.
 onnxruntime-gpu==1.27.0
 
 huggingface-hub==0.36.2

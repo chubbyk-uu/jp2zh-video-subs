@@ -24,6 +24,7 @@ from model_catalog import (
     model_download_state,
     model_specs,
 )
+from pipeline_runtime import CancellationToken, PipelineCancelled
 from portable_runtime import project_root
 
 
@@ -340,7 +341,7 @@ def observed_download_bytes(
             for path in cache.rglob("*.incomplete")
             if path.is_file()
         )
-    total = completed + adjacent_incomplete + incomplete
+    total = completed + max(adjacent_incomplete, incomplete)
     plan_total = plan.total_bytes
     return min(total, plan_total) if plan_total is not None else total
 
@@ -468,6 +469,7 @@ def download_remote_plan(
     force: bool = False,
     download_backend: str = "auto",
     progress_callback: Callable[[int], None] | None = None,
+    cancel: CancellationToken | None = None,
     event_callback: Callable[..., None] | None = None,
 ) -> None:
     if download_backend not in {"auto", "compat"}:
@@ -477,6 +479,8 @@ def download_remote_plan(
 
     destination = plan.spec.destination(root)
     destination.mkdir(parents=True, exist_ok=True)
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     if download_backend == "auto":
         common = {
             "repo_id": plan.spec.repo_id,
@@ -495,6 +499,8 @@ def download_remote_plan(
                     force=force,
                 )
                 for filename in plan.spec.filenames:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
                     remote = plan.files[filename]
 
                     def download_file() -> None:
@@ -518,8 +524,14 @@ def download_remote_plan(
                         progress_callback(native_completed)
             else:
                 snapshot_download(max_workers=max_workers, **common)
+            if cancel is not None:
+                cancel.raise_if_cancelled()
             return
+        except PipelineCancelled:
+            raise
         except Exception as exc:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
             logging.warning(
                 "Native Hugging Face/Xet download failed; using the "
                 "compatibility HTTP fallback: %s",
@@ -535,7 +547,12 @@ def download_remote_plan(
                     message=str(exc),
                 )
 
+    completed_bytes = 0
     for filename, remote in plan.files.items():
+        def report_file_progress(size: int) -> None:
+            if progress_callback is not None:
+                progress_callback(completed_bytes + size)
+
         logging.warning("Compatibility download: %s/%s", plan.spec.repo_id, filename)
         download_public_file(
             plan.spec,
@@ -545,7 +562,31 @@ def download_remote_plan(
             endpoint,
             revision=plan.revision,
             force=force,
+            on_progress=report_file_progress if progress_callback is not None else None,
+            cancel=cancel,
         )
+        _remove_native_partial(destination, filename, remote)
+        if progress_callback is not None:
+            completed_bytes += remote.size if remote.size is not None else safe_download_target(destination, filename).stat().st_size
+            progress_callback(completed_bytes)
+
+
+def _remove_native_partial(destination: Path, filename: str, remote: RemoteFileInfo) -> None:
+    """Remove only the native partial that the verified HTTP download replaced."""
+    from filelock import FileLock, Timeout
+    from huggingface_hub._local_folder import get_local_download_paths
+
+    if remote.digest is None or not (destination / ".cache" / "huggingface" / "download").is_dir():
+        return
+    paths = get_local_download_paths(destination, filename)
+    partial = paths.incomplete_path(remote.digest[1])
+    if not partial.is_file():
+        return
+    try:
+        with FileLock(str(paths.lock_path), timeout=0):
+            partial.unlink(missing_ok=True)
+    except (OSError, Timeout) as exc:
+        logging.warning("Could not clean native download partial for %s: %s", filename, exc)
 
 
 def _partial_metadata_path(partial: Path) -> Path:
@@ -653,6 +694,8 @@ def download_public_file(
     revision: str,
     request_get: Callable[..., Any] | None = None,
     chunk_size: int = 1024 * 1024,
+    on_progress: Callable[[int], None] | None = None,
+    cancel: CancellationToken | None = None,
     attempts: int = 3,
     force: bool = False,
 ) -> None:
@@ -660,6 +703,8 @@ def download_public_file(
     import requests
     from huggingface_hub import hf_hub_url
 
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     if attempts <= 0:
         raise ValueError("attempts must be positive")
     if remote.digest is None:
@@ -677,7 +722,9 @@ def download_public_file(
 
     identity = _download_identity(spec, filename, revision, remote)
     if force:
-        _remove_partial(partial, metadata)
+        identity["force_refresh"] = True
+        if _read_partial_identity(metadata) != identity:
+            _remove_partial(partial, metadata)
     elif partial.is_file():
         stored_identity = _read_partial_identity(metadata)
         if stored_identity is not None and stored_identity != identity:
@@ -713,7 +760,11 @@ def download_public_file(
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         offset = partial.stat().st_size if partial.is_file() else 0
-        headers = {"Range": f"bytes={offset}-"} if offset else {}
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        headers = {"Accept-Encoding": "identity"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
         try:
             _write_partial_identity(metadata, identity)
             with getter(
@@ -740,7 +791,9 @@ def download_public_file(
                     )
                 response.raise_for_status()
                 append = offset > 0 and response.status_code == 206
-                response_headers = getattr(response, "headers", {})
+                response_headers = getattr(response, "headers", None) or {}
+                if append and response_headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise RuntimeError(f"Unexpected Content-Encoding for ranged response: {filename}")
                 content_range = (
                     response_headers.get("Content-Range")
                     if hasattr(response_headers, "get")
@@ -759,12 +812,20 @@ def download_public_file(
                 if append and hasher is not None:
                     _feed_hasher_from_file(hasher, partial)
                 with partial.open("ab" if append else "wb") as stream:
+                    next_report = time.monotonic()
                     for chunk in response.iter_content(chunk_size=chunk_size):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
                         if not chunk:
                             continue
                         stream.write(chunk)
+                        if on_progress is not None and time.monotonic() >= next_report:
+                            on_progress(stream.tell())
+                            next_report = time.monotonic() + 0.5
                         if hasher is not None:
                             hasher.update(chunk)
+            if cancel is not None:
+                cancel.raise_if_cancelled()
             if not _remote_file_matches(
                 partial,
                 remote,
@@ -776,7 +837,11 @@ def download_public_file(
             partial.replace(target)
             metadata.unlink(missing_ok=True)
             return
+        except PipelineCancelled:
+            raise
         except Exception as exc:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
             last_error = exc
             if isinstance(exc, DownloadIntegrityError):
                 _remove_partial(partial, metadata)
@@ -822,9 +887,12 @@ def prepare_plans(
     writer: EventWriter,
     *,
     force: bool = False,
+    cancel: CancellationToken | None = None,
 ) -> tuple[RemoteModelPlan, ...]:
     plans: list[RemoteModelPlan] = []
     for spec in specs:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         cleanup_redundant_model_partials(spec, root)
         state = model_download_state(spec, root)
         if state == ModelInstallState.INSTALLED and not force:
@@ -854,10 +922,18 @@ def run_download_queue(
     download_backend: str = "auto",
     api: Any | None = None,
     downloader: Callable[..., None] = download_remote_plan,
+    cancel: CancellationToken | None = None,
 ) -> int:
     try:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         hub_api = api if api is not None else create_hub_api(endpoint, proxy)
-        plans = prepare_plans(specs, root, hub_api, writer, force=force)
+        plans = prepare_plans(specs, root, hub_api, writer, force=force, cancel=cancel)
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+    except PipelineCancelled:
+        writer.emit("cancelled")
+        return 130
     except Exception as exc:
         logging.exception("Model download preflight failed")
         writer.emit(
@@ -898,6 +974,8 @@ def run_download_queue(
         )
         monitor.start()
         try:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
             downloader(
                 plan,
                 root,
@@ -907,8 +985,13 @@ def run_download_queue(
                 download_backend=download_backend,
                 progress_callback=monitor.report_download_progress,
                 event_callback=writer.emit,
+                **({"cancel": cancel} if cancel is not None else {}),
             )
             validate_downloaded_model(plan, root)
+        except PipelineCancelled:
+            monitor.stop()
+            writer.emit("cancelled", model=plan.spec.key)
+            return 130
         except Exception as exc:
             logging.exception("Model download failed: %s", plan.spec.key)
             monitor.stop()
@@ -966,6 +1049,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--root", type=Path, default=project_root(Path(__file__)))
     parser.add_argument("--max-workers", type=int, default=4)
+    parser.add_argument("--cancel-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--force",
         action="store_true",
@@ -1000,6 +1084,7 @@ def main() -> int:
         force=args.force,
         proxy=args.proxy,
         download_backend=args.download_backend,
+        cancel=CancellationToken(args.cancel_file) if args.cancel_file is not None else None,
     )
 
 

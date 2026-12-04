@@ -12,6 +12,7 @@ importable without the GPU/model stack, e.g. in the orchestrator and the pytest 
 from __future__ import annotations
 
 import argparse
+import json
 import dataclasses
 import typing
 from pathlib import Path
@@ -200,8 +201,7 @@ def format_config_toml(values: dict) -> str:
         elif isinstance(value, (int, float)):
             rendered = repr(value)
         else:
-            text = str(value).replace("\\", "\\\\").replace('"', '\\"')
-            rendered = f'"{text}"'
+            rendered = json.dumps(str(value), ensure_ascii=False).replace(chr(127), "\\u007f")
         lines.append(f"{key} = {rendered}")
     return "\n".join(lines) + "\n"
 

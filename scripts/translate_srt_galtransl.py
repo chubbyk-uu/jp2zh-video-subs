@@ -9,7 +9,7 @@ from portable_runtime import prepare_llama_cuda_dependencies, project_root
 
 prepare_llama_cuda_dependencies(Path(__file__))
 
-from llama_cpp import Llama
+from translation_llm import TranslationContextOverflow, TranslationLlama as Llama, translate_chat
 
 from cli_config import add_dataclass_arguments, config_from_namespace
 from pipeline_configs import (
@@ -112,16 +112,15 @@ def translate_one(
     if history is None or is_context_sensitive_short_text(text):
         history = []
     # Official v3 sampling: temperature 0.3, top_p 0.8.
-    result = llm.create_chat_completion(
-        messages=build_messages(text, history, glossary),
-        max_tokens=512,
-        temperature=temperature,
-        top_p=0.8,
-        top_k=40,
-        repeat_penalty=1.0,
-        frequency_penalty=frequency_penalty,
-    )
-    return clean_translation(result["choices"][0]["message"]["content"])
+    try:
+        raw = translate_chat(
+            llm, lambda turns: build_messages(text, turns, glossary), history,
+            max_tokens=512, temperature=temperature, top_p=0.8,
+            top_k=40, repeat_penalty=1.0, frequency_penalty=frequency_penalty,
+        )
+    except TranslationContextOverflow:
+        return ""
+    return clean_translation(raw)
 
 
 def translate_with_retry(
@@ -133,21 +132,25 @@ def translate_with_retry(
     translated = translate_one(llm, text, history, glossary)
     # On degeneration (looping/runaway) raise frequency_penalty.
     if looks_degenerate(text, translated):
-        translated = translate_one(llm, text, history, glossary, frequency_penalty=0.2)
+        retried = translate_one(llm, text, history, glossary, frequency_penalty=0.2)
+        if retried and not looks_degenerate(text, retried):
+            translated = retried
     # Kana leak safety: retry standalone with a penalty; if kana still survives the
     # deterministic retry, nudge the sampling once to escape an echo.
     if KANA_RE.search(translated):
-        translated = translate_one(llm, text, [], glossary, frequency_penalty=0.2)
+        retried = translate_one(llm, text, [], glossary, frequency_penalty=0.2)
+        if retried and not KANA_RE.search(retried) and not looks_degenerate(text, retried):
+            translated = retried
     if KANA_RE.search(translated):
         retried = translate_one(llm, text, [], glossary, frequency_penalty=0.3, temperature=0.7)
-        if retried and not KANA_RE.search(retried):
+        if retried and not KANA_RE.search(retried) and not looks_degenerate(text, retried):
             translated = retried
     # Forbidden renderings are review signals, not interchangeable word pairs.
     # Keep an unresolved translation for the terms report instead of replacing
     # arbitrary substrings (e.g. 缔结 -> 合同 would corrupt 缔结契约).
     issues = glossary_issues(text, translated, glossary)
     if issues:
-        retried = translate_one(llm, text, [], tuple(issues))
+        retried = translate_one(llm, text, [], glossary)
         if (
             retried
             and not KANA_RE.search(retried)
@@ -210,15 +213,15 @@ def translate_block_checked(
     caller can keep good batch slots while falling back per-line only for bad slots.
     """
     src_lines = [normalize_source(s).replace("\n", " ") for s in sources]
-    result = llm.create_chat_completion(
-        messages=build_messages("\n".join(src_lines), history, union_terms(src_lines, glossary)),
-        max_tokens=min(1536, 160 * len(src_lines) + 256),
-        temperature=0.3,
-        top_p=0.8,
-        top_k=40,
-        repeat_penalty=1.0,
-    )
-    raw = result["choices"][0]["message"]["content"].strip()
+    terms = union_terms(src_lines, glossary)
+    try:
+        raw = translate_chat(
+            llm, lambda turns: build_messages("\n".join(src_lines), turns, terms), history,
+            max_tokens=min(1536, 160 * len(src_lines) + 256), trim_history=False,
+            temperature=0.3, top_p=0.8, top_k=40, repeat_penalty=1.0,
+        ).strip()
+    except TranslationContextOverflow:
+        return BlockTranslation(None, "context-window")
     lines = [ln for ln in (clean_translation(x) for x in raw.split("\n")) if ln]
     checked = validate_block_lines(src_lines, lines, glossary)
     return BlockTranslation(checked.lines, checked.reason, raw)
@@ -245,15 +248,16 @@ def translate_block_adaptive(
 ) -> tuple[list[str | None] | None, bool]:
     """Strict batch translation with a conservative recursive retry.
 
-    Only line-count mismatches are split and retried. Kana leaks and degenerate output
-    stay unsafe and fall back to the existing per-line path.
+    Split requests that exceed the context window or return the wrong line count.
+    Unsafe individual translations fall back to the per-line path.
     """
     checked = translate_block_checked(llm, sources, history, glossary)
     if checked.lines is not None:
         return checked.lines, checked.reason != "accepted"
-    if not checked.reason.startswith("line-count"):
+    context_overflow = checked.reason == "context-window"
+    if not (context_overflow or checked.reason.startswith("line-count")):
         return None, False
-    if len(sources) <= 2:
+    if len(sources) <= (1 if context_overflow else 2):
         return [None] * len(sources), False
 
     mid = len(sources) // 2
@@ -275,6 +279,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--n-gpu-layers", type=int, default=-1)
+    parser.add_argument("--flash-attn", action="store_true", help="Enable llama.cpp flash attention")
+    parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--terms-report", type=Path)
     parser.add_argument("--no-glossary", action="store_true")
     parser.add_argument("--no-terms-report", action="store_true")
@@ -300,6 +306,8 @@ def main() -> None:
     llm = Llama(
         model_path=str(args.model_path),
         n_ctx=4096,
+        seed=args.seed,
+        flash_attn=args.flash_attn,
         n_gpu_layers=args.n_gpu_layers,
         verbose=False,
     )
@@ -339,8 +347,8 @@ def main() -> None:
             print(f"{entry.index}: {translated}", flush=True)
 
         def translate_line(entry: Entry) -> str:
-            """Per-line translation with cache, empty retry, and adjacent-duplicate nudge."""
-            nonlocal cache_hits, duplicate_retries, duplicate_resolved
+            """Translate one cue with the standalone cache and empty-result retry."""
+            nonlocal cache_hits
             turns = history[-args.context_size :] if args.context_size > 0 else []
             source = normalize_source(entry.text)
             standalone = not turns or is_context_sensitive_short_text(source)
@@ -353,9 +361,11 @@ def main() -> None:
                 translation_cache[source] = translated
             if not translated:
                 translated = translate_one(llm, entry.text, [], glossary, frequency_penalty=0.2, temperature=0.7)
-            # Adjacent-duplicate nudge: ultra-short interjection lines tend to collapse
-            # onto the previous line's translation even when the source differs. One
-            # standalone retry; keep the duplicate if the model insists.
+            return translated
+
+        def retry_adjacent_duplicate(entry: Entry, translated: str) -> str:
+            nonlocal duplicate_retries, duplicate_resolved
+            source = normalize_source(entry.text)
             if prev_translated is not None and translated == prev_translated and source != prev_source:
                 duplicate_retries += 1
                 retried = translate_one(llm, entry.text, [], glossary, frequency_penalty=0.2)
@@ -364,17 +374,17 @@ def main() -> None:
                     and retried != prev_translated
                     and not KANA_RE.search(retried)
                     and not looks_degenerate(source, retried)
+                    and not glossary_issues(source, retried, glossary)
                 ):
                     translated = retried
                     duplicate_resolved += 1
-                    if standalone:
-                        translation_cache[source] = retried
             return translated
 
         idx = 0
         while idx < len(entries):
             if previous_end is not None and entries[idx].start - previous_end > HISTORY_RESET_SECONDS:
                 history = []
+                prev_translated = None
             # Group consecutive cues into a block, never crossing a >RESET gap (which is
             # a scene/turn boundary and also where history resets).
             block = [entries[idx]]
@@ -415,7 +425,7 @@ def main() -> None:
                     if translated_block is not None and translated_block[bi] is not None
                     else translate_line(entry)
                 )
-                emit(entry, translated, next_entry)
+                emit(entry, retry_adjacent_duplicate(entry, translated), next_entry)
             previous_end = block[-1].end
             idx = k
 

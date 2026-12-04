@@ -625,3 +625,23 @@ def test_restore_all_defaults_resets_settings_and_language(tmp_path, monkeypatch
         assert abs(window.log_edit.height() - window.DEFAULT_LOG_HEIGHT) <= 1
     finally:
         window.close()
+
+
+def test_empty_output_folder_blocks_start_and_wrap_zero_disables_spin(tmp_path, monkeypatch):
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("wrap", 0)
+    window = MainWindow(settings=settings)
+    try:
+        assert not window.wrap_spin.isEnabled()
+        video = tmp_path / "input.mp4"
+        video.touch()
+        window.add_paths([video])
+        window.output_edit.setText("  ")
+        warnings = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda _, title, message: warnings.append(message))
+        monkeypatch.setattr(window.controller, "start", lambda *_: pytest.fail("Queue should not start"))
+        window._start()
+        assert warnings == ["请选择输出目录和工作目录。"]
+    finally:
+        window.close()

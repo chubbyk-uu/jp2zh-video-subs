@@ -14,9 +14,9 @@ pip_cache="$lab_root/cache/pip"
 temp_dir="$lab_root/cache/temp"
 wheelhouse="$lab_root/cache/windows-wheels"
 python_zip="$downloads/python-3.12.10-embed-amd64.zip"
-get_pip="$downloads/get-pip.py"
+pip_wheel="$wheelhouse/pip-26.1.2-py3-none-any.whl"
 python_zip_sha256="4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
-get_pip_sha256="a341e1a43e38001c551a1508a73ff23636a11970b61d901d9a1cad2a18f57055"
+pip_wheel_sha256="382ff9f685ee3bc25864f820aa50505825f10f5458ffff07e30a6d96e5715cab"
 
 case "$runtime/" in
     "$lab_root/"*) ;;
@@ -34,14 +34,12 @@ if [[ ! -f "$python_zip" ]]; then
         https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip
     mv "$python_zip.part" "$python_zip"
 fi
-if [[ ! -f "$get_pip" ]]; then
-    curl --fail --location --retry 3 \
-        --output "$get_pip.part" \
-        https://bootstrap.pypa.io/get-pip.py
-    mv "$get_pip.part" "$get_pip"
+if [[ ! -f "$pip_wheel" ]]; then
+    echo "Missing pip wheel. Run download-runtime-wheels.sh first: $pip_wheel" >&2
+    exit 4
 fi
 printf '%s  %s\n' "$python_zip_sha256" "$python_zip" | sha256sum --check -
-printf '%s  %s\n' "$get_pip_sha256" "$get_pip" | sha256sum --check -
+printf '%s  %s\n' "$pip_wheel_sha256" "$pip_wheel" | sha256sum --check -
 
 if [[ ! -f "$runtime/python.exe" ]]; then
     unzip -q -o "$python_zip" -d "$runtime"
@@ -55,18 +53,19 @@ printf '%s\n' \
     'import site' \
     > "$runtime/python312._pth"
 
-get_pip_win="$(wslpath -w "$get_pip")"
+pip_wheel_win="$(wslpath -w "$pip_wheel")"
 pip_cache_win="$(wslpath -w "$pip_cache")"
 temp_win="$(wslpath -w "$temp_dir")"
 wheelhouse_win="$(wslpath -w "$wheelhouse")"
 package_win="$(wslpath -w "$package_root")"
 
 TEMP="$temp_win" TMP="$temp_win" PIP_CACHE_DIR="$pip_cache_win" \
-    "$runtime/python.exe" "$get_pip_win" \
+    "$runtime/python.exe" -c 'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("pip", run_name="__main__")' \
+    "$pip_wheel_win" install \
     --disable-pip-version-check \
     --no-warn-script-location \
     --no-index \
-    --find-links "$wheelhouse_win"
+    "$pip_wheel_win"
 
 TEMP="$temp_win" TMP="$temp_win" PIP_CACHE_DIR="$pip_cache_win" \
     "$runtime/python.exe" -m pip install \

@@ -444,7 +444,7 @@ def test_public_mirror_download_resumes_without_a_token(tmp_path):
 
     assert (destination / "model.bin").read_bytes() == b"abcdef"
     assert not partial.exists()
-    assert calls[0][1]["headers"] == {"Range": "bytes=3-"}
+    assert calls[0][1]["headers"] == {"Accept-Encoding": "identity", "Range": "bytes=3-"}
     assert "authorization" not in {
         key.lower() for key in calls[0][1]["headers"]
     }
@@ -875,7 +875,7 @@ def test_exact_size_corrupt_partial_is_not_promoted(tmp_path):
     )
 
     assert calls
-    assert calls[0][1]["headers"] == {}
+    assert calls[0][1]["headers"] == {"Accept-Encoding": "identity"}
     assert (destination / "model.bin").read_bytes() == b"right"
 
 
@@ -939,7 +939,7 @@ def test_partial_from_different_revision_is_discarded(tmp_path):
         request_get=fake_get,
     )
 
-    assert calls[0][1]["headers"] == {}
+    assert calls[0][1]["headers"] == {"Accept-Encoding": "identity"}
     assert (destination / "model.bin").read_bytes() == b"current"
 
 
@@ -983,3 +983,84 @@ def test_git_blob_checksum_is_verified(tmp_path):
         request_get=lambda *_args, **_kwargs: FakeResponse(),
     )
     assert (destination / "config.json").read_bytes() == data
+
+
+def test_interrupted_force_refresh_survives_cleanup_and_resumes(tmp_path):
+    from model_catalog import cleanup_redundant_model_partials
+
+    spec = model_specs(("whisperseg",))[0]
+    destination = spec.destination(tmp_path)
+    destination.mkdir(parents=True)
+    target = destination / "model.onnx"
+    target.write_bytes(b"old!")
+    requests = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def raise_for_status(self):
+            pass
+
+        @property
+        def status_code(self):
+            return 206 if len(requests) == 2 else 200
+
+        def iter_content(self, **_):
+            if len(requests) == 1:
+                yield b"ne"
+                raise KeyboardInterrupt
+            yield b"w!"
+
+    def get(url, **kwargs):
+        requests.append(kwargs["headers"])
+        return Response()
+
+    def download():
+        download_public_file(spec, target.name, sha256_info(b"new!"), destination, "https://hf-mirror.com",
+                             revision=spec.revision, request_get=get, force=True)
+
+    with pytest.raises(KeyboardInterrupt):
+        download()
+    assert cleanup_redundant_model_partials(spec, tmp_path) == 0
+    assert target.read_bytes() == b"old!"
+    download()
+    assert requests == [{"Accept-Encoding": "identity"}, {"Accept-Encoding": "identity", "Range": "bytes=2-"}]
+    assert target.read_bytes() == b"new!"
+
+
+def test_compat_cancel_keeps_written_part_and_verified_model(tmp_path):
+    from pipeline_runtime import CancellationToken, PipelineCancelled
+
+    spec = model_specs(("whisperseg",))[0]
+    destination = spec.destination(tmp_path)
+    destination.mkdir(parents=True)
+    target = destination / "model.onnx"
+    target.write_bytes(b"old!")
+    cancel = CancellationToken(tmp_path / "cancel")
+
+    class Response:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, **_):
+            yield b"ne"
+            cancel.path.touch()
+            yield b"w!"
+
+    with pytest.raises(PipelineCancelled):
+        download_public_file(spec, target.name, sha256_info(b"new!"), destination, "https://hf-mirror.com",
+                             revision=spec.revision, request_get=lambda *_, **_kwargs: Response(), force=True, cancel=cancel)
+    assert target.read_bytes() == b"old!"
+    assert (destination / "model.onnx.incomplete").read_bytes() == b"ne"

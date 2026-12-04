@@ -59,17 +59,18 @@ static int set_root_environment(const wchar_t *root) {
         return 0;
     }
 
-    if (!join_path(value, 32768, root, L"cache\\huggingface") ||
+    if (!join_path(value, 32768, root, L"cache") ||
+        (!CreateDirectoryW(value, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) ||
+        !join_path(value, 32768, root, L"cache\\huggingface") ||
         !SetEnvironmentVariableW(L"HF_HOME", value) ||
         !join_path(value, 32768, root, L"cache\\huggingface\\hub") ||
         !SetEnvironmentVariableW(L"HF_HUB_CACHE", value) ||
-        !join_path(value, 32768, root, L"cache\\huggingface\\transformers") ||
-        !SetEnvironmentVariableW(L"TRANSFORMERS_CACHE", value) ||
         !join_path(value, 32768, root, L"cache\\numba") ||
         !SetEnvironmentVariableW(L"NUMBA_CACHE_DIR", value) ||
         !join_path(value, 32768, root, L"cache\\torch") ||
         !SetEnvironmentVariableW(L"TORCH_HOME", value) ||
         !join_path(value, 32768, root, L"cache\\temp") ||
+        (!CreateDirectoryW(value, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) ||
         !SetEnvironmentVariableW(L"TEMP", value) ||
         !SetEnvironmentVariableW(L"TMP", value)) {
         return 0;
@@ -148,6 +149,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
             root,
             &startup,
             &process)) {
+        DWORD error_code = GetLastError();
         wchar_t message[512];
         wchar_t format[256];
         wchar_t title[128];
@@ -155,7 +157,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
             message,
             512,
             load_string(IDS_ERROR_START_FORMAT, format, 256),
-            GetLastError()
+            error_code
         );
         if (written < 0 || written >= 512) {
             wcscpy(message, load_string(IDS_ERROR_START_GENERIC, format, 256));

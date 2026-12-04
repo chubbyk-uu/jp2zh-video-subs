@@ -1,10 +1,12 @@
 """Modal model manager and subprocess controller for Hugging Face downloads."""
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import shutil
 import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -72,6 +74,8 @@ class ModelDownloadController(QObject):
         self.python_executable = python_executable
         self.download_script = download_script
         self.process: QProcess | None = None
+        self._cancel_dir: TemporaryDirectory | None = None
+        self._stderr_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._stdout_buffer = b""
         self._cancel_requested = False
         self._finished_emitted = False
@@ -141,7 +145,10 @@ class ModelDownloadController(QObject):
         process.readyReadStandardError.connect(self._read_stderr)
         process.finished.connect(self._process_finished)
         process.errorOccurred.connect(self._process_error)
+        self._cancel_dir = TemporaryDirectory(prefix="jp2zh-download-")
+        command.extend(("--cancel-file", str(Path(self._cancel_dir.name) / "cancel")))
         self.process = process
+        self._stderr_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._stdout_buffer = b""
         self._cancel_requested = False
         self._finished_emitted = False
@@ -151,12 +158,20 @@ class ModelDownloadController(QObject):
         if not self.is_running or self.process is None:
             return
         self._cancel_requested = True
-        self.process.terminate()
-        QTimer.singleShot(2500, self._kill_if_running)
+        process = self.process
+        try:
+            if self._cancel_dir is not None:
+                (Path(self._cancel_dir.name) / "cancel").touch()
+            else:
+                process.terminate()
+        except OSError as exc:
+            self.log_received.emit(f"{exc}\n")
+            process.terminate()
+        QTimer.singleShot(2500, lambda: self._kill_if_running(process))
 
-    def _kill_if_running(self) -> None:
-        if self.is_running and self.process is not None:
-            self.process.kill()
+    def _kill_if_running(self, process: QProcess) -> None:
+        if self.process is process and self.is_running:
+            process.kill()
 
     def _read_stdout(self) -> None:
         if self.process is None:
@@ -182,7 +197,7 @@ class ModelDownloadController(QObject):
             return
         data = bytes(self.process.readAllStandardError())
         if data:
-            self.log_received.emit(data.decode("utf-8", errors="replace"))
+            self.log_received.emit(self._stderr_decoder.decode(data))
 
     def _process_finished(
         self,
@@ -197,6 +212,9 @@ class ModelDownloadController(QObject):
             self._apply_stdout_line(self._stdout_buffer)
             self._stdout_buffer = b""
         self._read_stderr()
+        tail = self._stderr_decoder.decode(b"", final=True)
+        if tail:
+            self.log_received.emit(tail)
         cancelled = self._cancel_requested
         success = (
             not cancelled
@@ -205,6 +223,9 @@ class ModelDownloadController(QObject):
         )
         process = self.process
         self.process = None
+        if self._cancel_dir is not None:
+            self._cancel_dir.cleanup()
+            self._cancel_dir = None
         if process is not None:
             process.deleteLater()
         self.finished.emit(success, cancelled)
@@ -226,6 +247,9 @@ class ModelDownloadController(QObject):
         )
         process = self.process
         self.process = None
+        if self._cancel_dir is not None:
+            self._cancel_dir.cleanup()
+            self._cancel_dir = None
         if process is not None:
             process.deleteLater()
         self.finished.emit(False, False)

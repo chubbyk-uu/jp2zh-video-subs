@@ -164,3 +164,13 @@ def test_gender_probabilities_on_model_examples():
         probs[idx] = p[idx]
     assert probs["1"][1] > probs["1"][0]  # example1 -> female
     assert probs["2"][0] > probs["2"][1]  # example2 -> male
+
+
+def test_ass_escapes_only_control_sequences_and_wraps_wide_japanese():
+    assert escape_ass_text(r"C:\file") == r"C:\file"
+    assert escape_ass_text(r"C:\New") == r"C:\{}New"
+    text = "日本語" * 40
+    content = build_bilingual_ass([AssEntry("1", 0, 1, "字幕")], {"1": text}, default_options())
+    bottom = content.split(r"{\rJA}")[-1].strip()
+    assert r"\N" in bottom
+    assert bottom.replace(r"\N", "") == text

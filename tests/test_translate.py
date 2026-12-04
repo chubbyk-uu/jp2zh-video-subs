@@ -114,3 +114,18 @@ def test_parse_srt_preserves_timing_settings(tmp_path):
     assert padded_time(entry, None, lead_out=0.5, min_display=0.0) == (
         "00:00:01,000 --> 00:00:02,500 position:50%"
     )
+
+
+def test_clean_translation_preserves_spoken_countdowns():
+    for line in ("1、2、3！", "3. 2. 1.", "３、２、１！"):
+        assert clean_translation(line) == line
+    assert clean_translation("1. 你好\n2. 再见") == ""
+
+
+def test_lexical_short_replies_use_context_and_glossary_terms_match_occurrences():
+    from translation_common import DEFAULT_GLOSSARY, relevant_terms, glossary_issues
+    for line in ("行く", "誰？", "好き", "嘘", "ここ"):
+        assert not is_context_sensitive_short_text(line)
+    assert [t.source for t in relevant_terms("ご主人様。\n私の主人です。", DEFAULT_GLOSSARY)] == ["ご主人様", "主人"]
+    assert not relevant_terms("主人公です。", DEFAULT_GLOSSARY)
+    assert not glossary_issues("ご主人様。私の主人。", "主人。我丈夫。", DEFAULT_GLOSSARY)

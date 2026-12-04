@@ -261,3 +261,33 @@ def test_relative_gui_paths_work_from_a_different_launch_directory(tmp_path, mon
     if not cancel:
         assert task.outputs["ass"] == launch / "one.zh.ass"
     assert not runtime_dir.exists()
+
+
+def test_cancel_during_queue_transition_stops_the_next_task(tmp_path):
+    application()
+    controller = PipelineController()
+    controller._runtime_dir = tmp_path / "queue"
+    task = GuiTask(tmp_path / "waiting.mp4")
+    controller.tasks = [task]
+    assert controller.is_running
+    controller.cancel()
+    controller._start_next_task()
+    assert task.status == TaskStatus.WAITING
+    assert not controller.is_running
+
+
+def test_final_unterminated_event_applied_after_split_utf8(tmp_path):
+    application()
+    controller = PipelineController()
+    task = GuiTask(tmp_path / "video.mp4")
+    controller.current_task = task
+    controller.event_path = tmp_path / "events"
+    raw = '{"event":"job_completed","review_count":3,"outputs":{"ass":"日.ass"}}'.encode()
+    split = raw.index("日".encode()) + 1
+    controller.event_path.write_bytes(raw[:split])
+    controller._read_events()
+    with controller.event_path.open("ab") as stream:
+        stream.write(raw[split:])
+    controller._read_events(final=True)
+    assert task.review_count == 3
+    assert task.outputs["ass"].name == "日.ass"

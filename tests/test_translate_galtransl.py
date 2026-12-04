@@ -243,3 +243,12 @@ def test_looks_degenerate_flags_runaway_and_loops():
     assert looks_degenerate("はい", "好的好的好的好的好的好的") is True
     assert looks_degenerate("こんにちは", "你好") is False
     assert looks_degenerate("はい", "") is False
+
+
+def test_actual_batch_prompt_keeps_conflicting_terms_for_distinct_lines():
+    model = _StubLlm("主人。\n我丈夫。")
+    result = translate_block_checked(model, ["ご主人様。", "私の主人。"], ["刚才说到家里人。"], DEFAULT_GLOSSARY)
+    prompt = model.last_messages[-1]["content"]
+    assert "ご主人様->主人" in prompt and "主人->丈夫" in prompt
+    assert "刚才说到家里人。" in prompt
+    assert result.lines == ["主人。", "我丈夫。"]

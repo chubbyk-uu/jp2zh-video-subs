@@ -88,12 +88,18 @@ GlossaryT = TypeVar("GlossaryT", bound=GlossaryTermLike)
 def relevant_terms(text: str, glossary: tuple[GlossaryT, ...]) -> list[GlossaryT]:
     """Return source-matched glossary terms, keeping only the longest overlapping term."""
     kept: list[GlossaryT] = []
+    occupied = set()
     for term in sorted(glossary, key=lambda item: len(item.source), reverse=True):
-        if term.source not in text:
+        if not term.source:
             continue
-        if any(term.source in kept_term.source or kept_term.source in term.source for kept_term in kept):
-            continue
-        kept.append(term)
+        for match in re.finditer(re.escape(term.source), text):
+            if term.source == "主人" and text.startswith("主人公", match.start()):
+                continue
+            span = range(*match.span())
+            if occupied.isdisjoint(span):
+                occupied.update(span)
+                if term not in kept:
+                    kept.append(term)
     return kept
 
 
@@ -103,8 +109,11 @@ def matched_glossary_terms(source: str, glossary: tuple[GlossaryTerm, ...]) -> t
 
 def glossary_issues(source: str, translated: str, glossary: tuple[GlossaryTerm, ...]) -> list[GlossaryTerm]:
     issues: list[GlossaryTerm] = []
-    for term in matched_glossary_terms(source, glossary):
-        if any(item in translated for item in term.forbidden):
+    terms = matched_glossary_terms(source, glossary)
+    allowed = {term.target for term in terms}
+    for term in terms:
+        candidate = translated.replace("主人公", "") if term.source == "主人" else translated
+        if any(item in candidate and item not in allowed for item in term.forbidden):
             issues.append(term)
     return issues
 
@@ -129,7 +138,7 @@ def clean_translation(text: str, *, line_separator: str = "") -> str:
     text = re.sub(r"^(?:翻译结果|译文)[:：]\s*", "", text).strip()
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if any(re.match(
-        r"(?:\[\d+\]|\d+(?:[.)]\s+|、)|(?:解释|说明|翻译说明|Explanation|Translation notes)[:：]|```|</?(?:target|current|context)>)",
+        r"(?:\[\d+\]|\d+(?:[.)]\s+|、)\s*(?![\s\d])|(?:解释|说明|翻译说明|Explanation|Translation notes)[:：]|```|</?(?:target|current|context)>)",
         line, flags=re.I,
     ) for line in lines):
         return ""
@@ -143,8 +152,6 @@ def normalize_source(text: str) -> str:
 def is_context_sensitive_short_text(text: str) -> bool:
     compact = re.sub(r"\s+", "", text)
     compact = compact.translate(str.maketrans({"？": "?", "！": "!"}))
-    if len(compact) <= 2:
-        return True
     if re.fullmatch(r"[、。！？!?…ー〜・\-.]+", compact):
         return True
     filler_words = {
@@ -156,13 +163,12 @@ def is_context_sensitive_short_text(text: str) -> bool:
         "おー",
         "え?",
         "ああ",
-        "ここ",
     }
     return compact in filler_words
 
 
 def parse_srt(path: Path) -> list[Entry]:
-    blocks = re.split(r"\n\s*\n", path.read_text(encoding="utf-8").strip())
+    blocks = re.split(r"\n\s*\n", path.read_text(encoding="utf-8-sig").strip())
     entries: list[Entry] = []
     for block in blocks:
         lines = block.splitlines()
@@ -229,12 +235,18 @@ def write_terms_report(
     path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
+def is_short_vocalisation(text: str) -> bool:
+    return len(text) <= 16 and bool(re.fullmatch(r"(?:[哈啊哦嗯呵嘿呜…！!.？?]+|[aAhHoOwW]+[!.?]*)", text))
+
+
 def looks_degenerate(source: str, text: str) -> bool:
     """Detect runaway/looping translation output."""
     if not text:
         return False
     if len(text) > max(40, 3 * len(source) + 10):
         return True
+    if is_short_vocalisation(text):
+        return False
     for unit in range(1, 6):
         if re.search(r"(.{%d})\1{5,}" % unit, text):
             return True

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import hashlib
 import importlib
 import json
@@ -12,12 +13,12 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable
 
-from atomic_io import atomic_write_text
+from atomic_io import atomic_copy_file, atomic_write_text
 from cli_config import (
     add_prefixed_dataclass_arguments,
     apply_config_file,
@@ -154,8 +155,10 @@ def run(
             def stream_output() -> None:
                 assert proc.stdout is not None
                 pending = ""
-                while chunk := proc.stdout.read1(8192):
-                    text = chunk.decode("utf-8", errors="replace")
+                decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                while True:
+                    chunk = proc.stdout.read1(8192)
+                    text = decoder.decode(chunk, final=not chunk)
                     log.write_raw(text)
                     if output_line is not None:
                         pending += text.replace("\r", "\n")
@@ -164,6 +167,8 @@ def run(
                         for line in lines:
                             if line.strip():
                                 output_line(line.strip())
+                    if not chunk:
+                        break
                 if output_line is not None and pending.strip():
                     output_line(pending.strip())
 
@@ -300,13 +305,15 @@ def translation_provenance(
         "stage": "translation",
         "translator": translator,
         "translator_prompt_schema": {
-            "galtransl": "galtransl-v3-project-5",
-            "sakura": "sakura-v1-project-5",
-            "sugoi": "sugoi-numbered-batch-3",
+            "galtransl": "galtransl-v3-project-7",
+            "sakura": "sakura-v1-project-7",
+            "sugoi": "sugoi-numbered-batch-5",
         }.get(translator, "unknown"),
         "target_language": target,
         "context_size": settings.context_size,
         "translate_batch_size": settings.batch_size,
+        "seed": getattr(args, "translate_seed", None),
+        "flash_attn": bool(getattr(args, "translate_flash_attn", False)),
         "opencc_config": "s2t" if target == TargetLanguage.TRADITIONAL_CHINESE.value else None,
         "display_wrap_max_chars": settings.wrap_chars,
         "lead_out_seconds": getattr(args, "lead_out_seconds", 0.5),
@@ -397,7 +404,7 @@ def asr_provenance(
     payload: dict[str, object] = {
         "schema": MANIFEST_SCHEMA,
         "stage": "asr",
-        "processing_schema": "asr-scene-timestamps-2",
+        "processing_schema": "asr-scene-timestamps-4",
         "backend": args.asr,
         "settings": asdict(cfg),
         "input": hashed_output_identity(audio),
@@ -457,7 +464,7 @@ def effective_cleanup_policy(args: argparse.Namespace) -> str:
     return policy or ("delete_audio" if delete_audio else "keep_all")
 
 
-def cleanup_intermediate_files(policy: str, audio: Path, ja_srt: Path) -> list[Path]:
+def cleanup_intermediate_files(policy: str, audio: Path, ja_srt: Path, simplified: Path | None = None) -> list[Path]:
     """Delete only known pipeline intermediates and return the paths actually removed."""
     if policy not in CLEANUP_POLICIES:
         raise ValueError(f"Unknown cleanup policy: {policy}")
@@ -465,6 +472,8 @@ def cleanup_intermediate_files(policy: str, audio: Path, ja_srt: Path) -> list[P
     if policy in ("delete_audio", "final_only"):
         candidates.extend((audio, audio_manifest_path(audio)))
     if policy == "final_only":
+        if simplified is not None:
+            candidates.extend((simplified, translation_review_path(simplified)))
         candidates.extend((
             ja_srt,
             ja_srt.with_suffix(ja_srt.suffix + ".meta.json"),
@@ -953,7 +962,7 @@ def build_translate_command(args: argparse.Namespace, input_srt: Path, output_sr
     else:
         cfg = SakuraTranslateConfig(**common)
 
-    return [
+    command = [
         sys.executable,
         str(translate_script),
         str(input_srt),
@@ -963,6 +972,11 @@ def build_translate_command(args: argparse.Namespace, input_srt: Path, output_sr
         str(translate_model),
         *config_to_cli_args(cfg),
     ]
+    if getattr(args, "translate_seed", None) is not None:
+        command.extend(("--seed", str(args.translate_seed)))
+    if getattr(args, "translate_flash_attn", False):
+        command.append("--flash-attn")
+    return command
 
 
 def build_bilingual_command(args: argparse.Namespace, zh_srt: Path, ja_srt: Path, output_ass: Path, audio: Path) -> list[str]:
@@ -1004,7 +1018,6 @@ def build_quality_command(
     cfg = QualityReportConfig()
     if getattr(args, "asr", None) in ("anime", "qwen"):
         asr_cfg = asr_config_for_command(args)
-        cfg.vad_backend = "whisperseg" if args.asr == "anime" else cfg.vad_backend
         for name in (
             "whisperseg_model", "whisperseg_max_speech", "whisperseg_hard_max_speech",
             "whisperseg_soft_split_lookback", "whisperseg_max_group",
@@ -1300,9 +1313,16 @@ def process_video_stages(
                 f"Display warning: {overlong} English cues cannot fit within "
                 f"two lines of {wrap_max_chars} characters; kept as balanced two-line subtitles."
             )
-    review = read_json_object(translation_review_path(translated_output)) or {}
+    review_source = translated_output if translation_ran else output
+    review = read_json_object(translation_review_path(review_source)) or {}
     review_count = int(review.get("review_count", 0))
-    if translated_output != output and review:
+    if review_source != output and review:
+        if review_count:
+            from opencc import OpenCC
+            converter = OpenCC("s2t")
+            for cue in review.get("cues", []):
+                if isinstance(cue.get("output"), str):
+                    cue["output"] = converter.convert(cue["output"])
         atomic_write_json(translation_review_path(output), review)
     if review_count:
         translation_manifest.unlink(missing_ok=True)
@@ -1350,7 +1370,7 @@ def process_video_stages(
         source = bilingual_output if bilingual_output is not None else output
         destination = video.parent / source.name
         if destination != source:
-            shutil.copy2(source, destination)
+            atomic_copy_file(source, destination)
         copied_to_video = destination
 
     cleanup_policy = effective_cleanup_policy(args)
@@ -1364,7 +1384,8 @@ def process_video_stages(
         cancel_token.raise_if_cancelled()
         events.emit("stage_started", policy=cleanup_policy, **cleanup_fields)
         try:
-            removed = cleanup_intermediate_files(cleanup_policy, audio, ja_srt)
+            removed = cleanup_intermediate_files(cleanup_policy, audio, ja_srt,
+                                                 translated_output if translated_output != output else None)
         except Exception as exc:
             events.emit("stage_failed", policy=cleanup_policy, error=str(exc), **cleanup_fields)
             raise
@@ -1502,6 +1523,8 @@ def main() -> None:
         "--display-wrap-max-chars", type=int, default=None,
         help="Wrap long final cues for display (default: 20 for Chinese, 60 for English; 0 disables)",
     )
+    parser.add_argument("--translate-seed", type=int, help="Override the translator sampling seed")
+    parser.add_argument("--translate-flash-attn", action="store_true", help="Enable llama.cpp flash attention")
     parser.add_argument("--language", default="ja")
     parser.add_argument(
         "--target-language",
@@ -1626,6 +1649,13 @@ def main() -> None:
         action="store_true",
         help="Apply the Whisper-style hallucination/near-duplicate filters to Qwen output (off by default).",
     )
+    additional_qwen_fields = {"collapse_recovery", "collapse_repeats", "collapse_repeats_keep",
+                              "collapse_repeats_threshold", "scene_asr_pad_seconds", "stepdown",
+                              "stepdown_fallback_group"}
+    add_prefixed_dataclass_arguments(
+        parser, QwenAsrConfig, "qwen_", default_none=True,
+        skip={field.name for field in fields(QwenAsrConfig)} - additional_qwen_fields,
+    )
     anime_group = parser.add_argument_group("Anime ASR")
     add_prefixed_dataclass_arguments(
         anime_group,
@@ -1671,15 +1701,19 @@ def main() -> None:
     if shutil.which("ffmpeg") is None:
         raise SystemExit("Missing ffmpeg on PATH; install it (e.g. sudo apt install ffmpeg).")
 
+    asr_cfg = asr_config_for_command(args)
+    if asr_cfg.vad_chunks:
+        require_file(Path(asr_cfg.whisperseg_model), "WhisperSeg ONNX model")
     if args.asr == "anime":
-        anime_cfg = asr_config_for_command(args)
+        anime_cfg = asr_cfg
         require_file(Path(anime_cfg.text_model), "anime-whisper model")
         if anime_cfg.timestamp_mode != "vad_only":
             require_file(QWEN_ALIGNER_MODEL, "Qwen3 forced aligner")
         require_file(QWEN_TRANSCRIBE_SCRIPT, "transcription script")
     elif args.asr == "qwen":
         require_file(QWEN_ASR_MODEL, "Qwen3-ASR model")
-        require_file(QWEN_ALIGNER_MODEL, "Qwen3 forced aligner")
+        if asr_cfg.timestamp_mode != "vad_only":
+            require_file(QWEN_ALIGNER_MODEL, "Qwen3 forced aligner")
         require_file(QWEN_TRANSCRIBE_SCRIPT, "Qwen transcription script")
     if args.translator == "sakura":
         require_file(SAKURA_MODEL, "Sakura model")

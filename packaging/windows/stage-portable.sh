@@ -38,9 +38,13 @@ mkdir -p \
     "$package_root/runtime" \
     "$package_root/work"
 
-rsync -a --delete \
+rsync -a --delete --delete-excluded \
     --exclude '__pycache__/' \
     --exclude '*.pyc' \
+    --exclude '/ab_blind_test*' --include '/evaluation_core.py' --exclude '/*evaluation*.py' \
+    --exclude '/evaluate_subtitles.py' --exclude '/build_translation_review.py' \
+    --exclude '/probe_qwen_stage6.py' --exclude '/run_qwen_stage6_benchmark.py' \
+    --exclude '/subtitle_benchmark.py' --exclude '/update-gui-translations.sh' --exclude '*.ts' \
     "$source_root/scripts/" "$package_root/app/scripts/"
 
 for catalog in languages.json jp2zh_zh_CN.qm jp2zh_zh_TW.qm; do

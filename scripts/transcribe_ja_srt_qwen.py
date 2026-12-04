@@ -28,7 +28,7 @@ from asr_common import (
 from cli_config import add_dataclass_arguments
 from pipeline_configs import AnimeAsrConfig, QwenAsrConfig, raise_for_config_issues, validate_asr_config
 from portable_runtime import project_root
-from srt_utils import Interval
+from srt_utils import Interval, merge_intervals
 
 
 PROJECT_ROOT = project_root(Path(__file__))
@@ -57,7 +57,7 @@ SENTENCE_END_CHARS = "。？！?!"
 SENTENCE_END_CHARS_NO_ELLIPSIS = SENTENCE_END_CHARS.replace("…", "")
 # Punctuation/whitespace that carries no timing and is ignored when matching the
 # punctuated `result.text` against the forced-aligner character stream.
-PUNCT_CHARS = set("。、，,！？!?…．・「」『』（）()【】〔〕〜~ー　 \t\r\n")
+PUNCT_CHARS = set("。、，,！？!?…．.♪‥\"・「」『』（）()【】〔〕〜~ー　 \t\r\n")
 # Clause/sentence punctuation preferred as cut points when a cue must be split.
 BREAK_PUNCT = set("。、，,！？!?…．")
 # A cue whose raw (pre-floor) aligned span is at or below this is treated as a
@@ -146,6 +146,8 @@ def production_metadata_chunks(raw: dict, chunk_results: list[ChunkResult]) -> l
         raw_chunk = raw_chunks[index] if index < len(raw_chunks) else {}
         if not isinstance(raw_chunk, dict):
             raw_chunk = {}
+        if raw_chunk.get("superseded_by_stepdown") or raw_chunk.get("discarded_retry"):
+            continue
         if index < len(chunk_results):
             chunk = asdict(chunk_results[index])
         else:
@@ -192,7 +194,7 @@ def load_full_audio(path: Path):
     import soundfile as sf
 
     data, samplerate = sf.read(str(path), dtype="float32", always_2d=False)
-    return data, int(samplerate)
+    return (data.mean(axis=1) if data.ndim > 1 else data), int(samplerate)
 
 
 def item_text(item) -> str:
@@ -275,10 +277,13 @@ def flatten_item_chars(time_stamps, max_char_seconds: float) -> list[tuple[str, 
 def source_authoritative_char_times(
     text: str,
     aligned: list[tuple[str, float, float]],
+    *,
+    clip_duration: float | None = None,
+    max_char_seconds: float = 0.5,
 ) -> list[tuple[str, float, float]]:
     """Map every source character onto the aligner's timing stream.
 
-    Anime text is authoritative, but the forced aligner can omit a short source
+    The transcript is authoritative, but the forced aligner can omit a short source
     unit entirely. Sequence alignment preserves matched timings and interpolates
     only missing source characters, preventing a truncated aligner stream from
     silently deleting later sentences.
@@ -287,9 +292,12 @@ def source_authoritative_char_times(
     if not source:
         return []
     if not aligned:
-        return [(char, 0.0, 0.0) for char in source]
+        step = (clip_duration or 0.0) / len(source)
+        return [(char, i * step, (i + 1) * step) for i, char in enumerate(source)]
 
     target = [char for char, _, _ in aligned]
+    if source == target:
+        return aligned
     mapped: list[tuple[float, float] | None] = [None] * len(source)
     matcher = difflib.SequenceMatcher(None, source, target, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
@@ -315,8 +323,12 @@ def source_authoritative_char_times(
         next_start = mapped[run_end][0] if run_end < len(mapped) and mapped[run_end] else None
         if previous_end is None:
             previous_end = next_start if next_start is not None else aligned[0][1]
+            if clip_duration is not None:
+                previous_end = max(0.0, previous_end - (run_end - run_start) * max_char_seconds)
         if next_start is None:
             next_start = previous_end
+            if clip_duration is not None:
+                next_start = min(clip_duration, previous_end + (run_end - run_start) * max_char_seconds)
         width = max(0.0, next_start - previous_end) / (run_end - run_start)
         for offset, source_idx in enumerate(range(run_start, run_end)):
             mapped[source_idx] = (
@@ -423,7 +435,7 @@ def _split_segment(
     i, n = 0, len(tokens)
     while i < n:
         j = i + 1
-        while j < n and (j - i) < max_chars and (tokens[j - 1][2] - tokens[i][1]) <= max_duration:
+        while j < n and (j - i) < max_chars and (tokens[j][2] - tokens[i][1]) <= max_duration + 1e-9:
             j += 1
         if j >= n:
             pieces.append(tokens[i:n])
@@ -576,6 +588,7 @@ def sentences_from_alignment(
     collapse_fillers: bool = True,
     ellipsis_hard_split: bool = True,
     split_internal_gaps: bool = True,
+    clip_duration: float | None = None,
 ) -> list[SubtitleEntry]:
     """Build cues from the raw transcript, timed via the aligner stream.
 
@@ -588,8 +601,8 @@ def sentences_from_alignment(
     exceeds max_chars/max_duration even when Qwen emitted no punctuation.
     """
     char_times = flatten_item_chars(time_stamps, max_char_seconds)
-    if not split_internal_gaps:
-        char_times = source_authoritative_char_times(text, char_times)
+    char_times = source_authoritative_char_times(text, char_times, clip_duration=clip_duration,
+                                                 max_char_seconds=max_char_seconds)
     units = split_into_units(text, max_chars, ellipsis_hard=ellipsis_hard_split)
     entries: list[SubtitleEntry] = []
     pos = 0
@@ -673,31 +686,24 @@ def sentences_from_alignment(
 
 
 def drop_same_start_piles(entries: list[SubtitleEntry], tol: float = 0.05) -> list[SubtitleEntry]:
-    """Drop cues piled on a single start time, keeping the first.
+    """Resolve collapsed timestamp piles without discarding genuinely timed cues.
 
-    In near-silent low-value filler regions the forced aligner collapses many characters
-    onto one timestamp, producing several cues with the same start that the shared
-    overlap resolver leaves alone (it skips equal starts to avoid zero-duration
-    cues). Their timing is meaningless, so rather than fan them into a flashing
-    staircase we collapse each same-start pile to a single cue.
-
-    Which member to keep depends on *why* they share a start. Two cases:
-      - Moaning staircase: every member is a collapsed point (zero raw span). Their
-        order is arbitrary, so we keep the first.
-      - Snapped trailing word: a short word the aligner could not localise (e.g. a
-        trailing 「です。」) is stamped on the *next* utterance's onset, so a collapsed
-        point lands on the same start as a genuinely-timed full sentence. Keeping the
-        first would drop the real line, so a real-span cue always wins over a
-        collapsed point.
-    Genuinely distinct cues have different start times and are untouched.
+    Preserve source order on timing ties. Anime units from the same frame
+    can be joined to retain their text. Separately recognised frames remain
+    distinct even when they contain the same words.
     """
-    ordered = sorted(entries, key=lambda e: (e.start, e.end))
+    ordered = sorted(entries, key=lambda e: e.start)
     result: list[SubtitleEntry] = []
     for entry in ordered:
         if result and entry.start - result[-1].start <= tol:
-            previous_source = getattr(result[-1], "_anime_source_text", None)
-            current_source = getattr(entry, "_anime_source_text", None)
-            if previous_source is not None and previous_source == current_source:
+            previous_source = result[-1].source_frame_id
+            current_source = entry.source_frame_id
+            different_frames = (previous_source is not None and current_source is not None
+                                and previous_source is not current_source)
+            if different_frames or not (entry.collapsed or result[-1].collapsed):
+                result.append(entry)
+                continue
+            if previous_source is not None and previous_source is current_source:
                 # Both cues are distinct source units from one authoritative Anime
                 # frame. The aligner collapsed their clocks, not their text; keep
                 # both as one cue instead of choosing one and deleting the other.
@@ -706,8 +712,7 @@ def drop_same_start_piles(entries: list[SubtitleEntry], tol: float = 0.05) -> li
                 result[-1].collapsed = result[-1].collapsed and entry.collapsed
                 continue
             # Replace the kept cue only when it is a collapsed point and the new one
-            # is genuinely timed; otherwise keep the first (both real, or both
-            # collapsed, or kept-real vs new-collapsed).
+            # is genuinely timed; otherwise keep the first collapsed point or real cue.
             if result[-1].collapsed and not entry.collapsed:
                 result[-1] = entry
             continue
@@ -843,7 +848,7 @@ def collapse_repeated_phrases(text: str, threshold: int = 4, keep: int = 2, max_
             while cp + plen <= n and text[cp:cp + plen] == unit:
                 count += 1
                 cp += plen
-            if count >= threshold and count > best_count:
+            if count >= threshold and count > best_count and not any(ch.isdecimal() for ch in unit):
                 best_len, best_count = plen, count
         if best_count >= threshold:
             out.append(text[pos:pos + best_len] * min(keep, best_count))
@@ -995,14 +1000,14 @@ def finalize_qwen_entries(entries: list[SubtitleEntry], args: argparse.Namespace
             if entry.end - entry.start >= args.min_cue_seconds:
                 filtered.append(entry)
                 continue
-            source = getattr(entry, "_anime_source_text", None)
+            source = entry.source_frame_id
             if source is None:
                 continue
-            if filtered and getattr(filtered[-1], "_anime_source_text", None) == source:
+            if filtered and filtered[-1].source_frame_id is source:
                 filtered[-1].text += entry.text
                 filtered[-1].end = max(filtered[-1].end, entry.end)
                 continue
-            if index + 1 < len(entries) and getattr(entries[index + 1], "_anime_source_text", None) == source:
+            if index + 1 < len(entries) and entries[index + 1].source_frame_id is source:
                 entries[index + 1].text = entry.text + entries[index + 1].text
                 entries[index + 1].start = min(entry.start, entries[index + 1].start)
                 continue
@@ -1047,6 +1052,7 @@ class ChunkJob:
     # cue shaping, or ownership; they are emitted in raw dumps for cut analysis.
     left_boundary_reason: str = "unknown"
     right_boundary_reason: str = "unknown"
+    retry_parent: int | None = None
 
 
 def _clip_relative_speech(intervals: list[Interval], job_start: float, job_end: float) -> list[Interval]:
@@ -1137,8 +1143,17 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
         )
 
 
-def normalize_runtime_args(args: argparse.Namespace) -> None:
+def normalize_runtime_args(args: argparse.Namespace, raw: dict | None = None) -> None:
     """Apply backend-dependent defaults after parsing shared qwen/anime flags."""
+    defaults = QwenAsrConfig()
+    metadata = raw or {}
+    if getattr(args, "text_backend", None) is None:
+        backend = metadata.get("text_backend")
+        if not backend and any("clean_text" in chunk for chunk in metadata.get("chunks", ())):
+            backend = "anime"
+        args.text_backend = backend or defaults.text_backend
+    if getattr(args, "timestamp_mode", None) is None:
+        args.timestamp_mode = metadata.get("timestamp_mode") or defaults.timestamp_mode
     if getattr(args, "whisperseg_context_mode", None) is None:
         # Both backends default to no context merge (Stage 6.7): the short
         # scene-processed frames are the stable production path; longer qwen
@@ -1220,19 +1235,30 @@ def _reconcile_semantic_scene_groups(
             continue
 
         source_groups = [ordered[idx][1] for idx in indices]
-        segments = sorted(
-            (seg for group in source_groups for seg in group),
-            key=lambda seg: (float(seg.start), float(seg.end)),
-        )
+        def speech_bounds(seg):
+            start = getattr(seg, "speech_start", None)
+            end = getattr(seg, "speech_end", None)
+            return (seg.start if start is None else start, seg.end if end is None else end)
+
+        segments = sorted((seg for group in source_groups for seg in group), key=speech_bounds)
         merged: list[SpeechSegment] = []
         for seg in segments:
-            start, end = float(seg.start), float(seg.end)
-            if merged and start <= merged[-1].end + 1e-9:
-                if end > merged[-1].end:
-                    merged[-1].end = end
-                    merged[-1].end_reason = str(getattr(seg, "end_reason", "unknown"))
+            start, end = speech_bounds(seg)
+            reason = str(getattr(seg, "end_reason", "unknown"))
+            if merged and start <= merged[-1].speech_end + 1e-9:
+                previous = merged[-1]
+                previous.start = min(previous.start, seg.start)
+                previous.end = max(previous.end, seg.end)
+                if end > previous.speech_end:
+                    previous.speech_end = end
+                    previous.end_reason = reason
             else:
-                merged.append(SpeechSegment(start, end, str(getattr(seg, "end_reason", "unknown"))))
+                merged.append(SpeechSegment(seg.start, seg.end, reason, start, end))
+        for left, right in zip(merged, merged[1:]):
+            if left.end > right.start:
+                middle = (left.speech_end + right.speech_start) / 2
+                left.end = min(left.end, middle)
+                right.start = max(right.start, middle)
 
         regrouped = group_segments(merged, max_group_duration_s, chunk_threshold_s)
         if regrouped:
@@ -1389,6 +1415,9 @@ def build_whisperseg_jobs(audio, samplerate: int, duration: float, args: argpars
                 for s in g:
                     s.start += asr_start
                     s.end += asr_start
+                    if getattr(s, "speech_start", None) is not None:
+                        s.speech_start += asr_start
+                        s.speech_end += asr_start
                 scene_candidates.append((scene_idx, g))
         groups = _reconcile_semantic_scene_groups(
             scene_candidates,
@@ -1440,7 +1469,7 @@ def reframe_collapsed_jobs(audio, samplerate: int, collapsed_jobs: list[ChunkJob
     )
     min_frame = float(args.whisperseg_min_frame_seconds)
     sub_jobs: list[ChunkJob] = []
-    for job in collapsed_jobs:
+    for parent_index, job in enumerate(collapsed_jobs):
         clip = audio[int(job.start * samplerate) : int(job.end * samplerate)]
         if len(clip) < int(min_frame * samplerate):
             continue
@@ -1463,6 +1492,7 @@ def reframe_collapsed_jobs(audio, samplerate: int, collapsed_jobs: list[ChunkJob
                 keep_hi,
                 left_boundary_reason="stepdown",
                 right_boundary_reason="stepdown",
+                retry_parent=parent_index,
             )
             sub.speech = [Interval(s.start - fs, s.end - fs) for s in g]
             sub_jobs.append(sub)
@@ -1515,8 +1545,18 @@ def chunk_entries(
         collapse_fillers=getattr(args, "collapse_filler_repetition", True),
         ellipsis_hard_split=not anime_backend,
         split_internal_gaps=not anime_backend,
+        clip_duration=source_end - start if source_end is not None and not anime_backend else None,
     )
-    kept = [e for e in sentence_entries if keep_lo <= (e.start + e.end) / 2.0 < keep_hi]
+    # An ownership window covering the complete slice has no neighbouring job
+    # to claim a cue rounded onto its right edge by the aligner.
+    whole_slice = source_end is not None and keep_lo == start and keep_hi >= source_end
+    if whole_slice:
+        kept = sentence_entries
+        for entry in kept:
+            entry.start = max(start, min(entry.start, source_end))
+            entry.end = max(entry.start, min(entry.end, source_end))
+    else:
+        kept = [e for e in sentence_entries if keep_lo <= (e.start + e.end) / 2.0 < keep_hi]
     for entry in kept:
         entry.end = max(entry.end, entry.start + args.min_duration)
         entry.end = min(entry.end, entry.start + args.phrase_max_duration)
@@ -1534,7 +1574,9 @@ def chunk_entries(
             max_duration=getattr(args, "phrase_max_duration", 8.0),
         )
     else:
+        frame_id = object()
         for entry in kept:
+            entry.source_frame_id = frame_id
             entry._anime_source_text = text
             entry._anime_source_start = start
             entry._anime_source_end = source_end if source_end is not None else max(e.end for e in kept)
@@ -1551,29 +1593,18 @@ def _speech_regions_for_vad_only(clip_duration: float, speech_regions: list[Inte
             regions.append(Interval(start, end))
     if not regions and clip_duration > 0:
         regions.append(Interval(0.0, clip_duration))
-    return regions
+    return merge_intervals(regions)
 
 
-def _map_speech_offset(regions: list[Interval], position: float) -> float:
-    """Map a position in concatenated-speech seconds back to clip-relative time."""
+def _speech_position(regions: list[Interval], position: float) -> tuple[Interval, float]:
+    """Return the region and time of a character's start on the speech timeline."""
     remaining = max(0.0, position)
     for iv in regions:
         span = iv.end - iv.start
-        if remaining <= span:
-            return iv.start + remaining
-        remaining -= span
-    return regions[-1].end if regions else 0.0
-
-
-def _region_at_speech_offset(regions: list[Interval], position: float) -> Interval:
-    """Return the speech region owning a concatenated-speech position."""
-    remaining = max(0.0, position)
-    for iv in regions:
-        span = iv.end - iv.start
-        if remaining <= span:
-            return iv
-        remaining -= span
-    return regions[-1]
+        if remaining < span - 1e-9:
+            return iv, iv.start + remaining
+        remaining = max(0.0, remaining - span)
+    return regions[-1], regions[-1].end
 
 
 def vad_only_items_for_text(text: str, clip_duration: float, speech_regions: list[Interval]) -> list[_RawItem]:
@@ -1598,11 +1629,8 @@ def vad_only_items_for_text(text: str, clip_duration: float, speech_regions: lis
     for i, ch in enumerate(chars):
         speech_start = total * i / n
         speech_end = total * (i + 1) / n
-        region = _region_at_speech_offset(regions, speech_start)
-        start = _map_speech_offset(regions, speech_start)
-        end = min(_map_speech_offset(regions, speech_end), region.end)
-        if end < start:
-            end = start
+        region, start = _speech_position(regions, speech_start)
+        end = min(start + (speech_end - speech_start), region.end)
         items.append(_RawItem(ch, start, end))
     return items
 
@@ -1648,7 +1676,9 @@ def anime_vad_only_frame_entry(text: str, start: float, end: float) -> list[Subt
         return []
 
     def mark_source(entries: list[SubtitleEntry]) -> list[SubtitleEntry]:
+        frame_id = object()
         for entry in entries:
+            entry.source_frame_id = frame_id
             entry._anime_source_text = text
             entry._anime_source_start = start
             entry._anime_source_end = end
@@ -1696,8 +1726,8 @@ def entries_from_raw(raw: dict, args: argparse.Namespace) -> list[SubtitleEntry]
         and getattr(args, "timestamp_mode", "aligner_fallback") == "aligner_only"
     )
     for ch in raw["chunks"]:
-        if ch.get("superseded_by_stepdown"):
-            continue  # step-down re-framed this collapsed chunk; its cues live in later "stepdown" chunks
+        if ch.get("superseded_by_stepdown") or ch.get("discarded_retry"):
+            continue  # Replay only the selected result for each recognition frame.
         raw_backend = raw.get("text_backend", getattr(args, "text_backend", "qwen"))
         anime_vad_only_raw = (
             "clean_text" in ch
@@ -1759,7 +1789,7 @@ def entries_from_raw(raw: dict, args: argparse.Namespace) -> list[SubtitleEntry]
                     args=args,
                 )
             )
-    entries.sort(key=lambda e: (e.start, e.end))
+    entries.sort(key=lambda e: e.start)
     return entries
 
 
@@ -1939,6 +1969,7 @@ def run_resilient_batches(
     clear_oom: Callable[[], None] | None = None,
     on_split: Callable[[int, int], None] | None = None,
     on_success: Callable[[int, list[_BatchOutput]], None] | None = None,
+    collect_outputs: bool = True,
 ) -> tuple[list[_BatchOutput], int]:
     """Generate ordered batches and keep a smaller batch size after an OOM retry."""
     if batch_size <= 0:
@@ -1972,7 +2003,8 @@ def run_resilient_batches(
             raise RuntimeError(
                 f"Batch generator returned {len(generated)} results for {len(batch)} inputs"
             )
-        outputs.extend(generated)
+        if collect_outputs:
+            outputs.extend(generated)
         cursor += len(batch)
         completed += len(generated)
         if on_success is not None:
@@ -2115,11 +2147,13 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
         )
         aligner_language = qwen_aligner_language(getattr(args, "language", None))
         t1 = time.time()
-        for gstart in range(0, len(idxs), args.batch_size):
-            gi = idxs[gstart : gstart + args.batch_size]
+        def align_batch(gi):
             clips = [(audio[int(jobs[i].start * samplerate) : int(jobs[i].end * samplerate)], samplerate) for i in gi]
-            texts = [clean_texts[i] for i in gi]
-            results = aligner.align(audio=clips, text=texts, language=[aligner_language] * len(clips))
+            return aligner.align(audio=clips, text=[clean_texts[i] for i in gi], language=[aligner_language] * len(gi))
+
+        def record_alignment(done, results):
+            nonlocal n_collapsed
+            gi = idxs[done - len(results):done]
             for i, res in zip(gi, results):
                 items = getattr(res, "items", None)
                 if items is None:
@@ -2136,8 +2170,12 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
                 job_items[i] = out_items
                 if sentinel["status"] == "COLLAPSED":
                     n_collapsed += 1
-            done = min(gstart + args.batch_size, len(idxs))
             print(f"[anime-align] {done}/{len(idxs)} elapsed={time.time() - t1:.0f}s collapsed={n_collapsed}", flush=True)
+        run_resilient_batches(
+            idxs, args.batch_size, align_batch,
+            is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
+            clear_oom=clear_cuda_oom, on_success=record_alignment, collect_outputs=False,
+        )
         del aligner
         gc.collect()
         if torch.cuda.is_available():
@@ -2197,7 +2235,7 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
             )
         )
 
-    entries.sort(key=lambda e: (e.start, e.end))
+    entries.sort(key=lambda e: e.start)
     print(
         f"anime done: clips={len(jobs)} non_empty={len(idxs)} collapsed={n_collapsed} "
         f"recovered(vad={n_recovered['vad_guided']}, prop={n_recovered['proportional']}, "
@@ -2232,6 +2270,9 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
     from qwen_asr import Qwen3ASRModel
 
     use_vad_only = getattr(args, "timestamp_mode", "aligner_fallback") == "vad_only"
+    audio, samplerate = load_full_audio(args.audio)
+    duration = audio.shape[0] / float(samplerate)
+    jobs, mode = build_qwen_jobs(audio, samplerate, duration, args)
     model = Qwen3ASRModel.from_pretrained(
         str(args.model),
         dtype=getattr(torch, args.dtype),
@@ -2246,9 +2287,6 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
     )
     generation_config = apply_qwen_generation_config(model, args)
 
-    audio, samplerate = load_full_audio(args.audio)
-    duration = audio.shape[0] / float(samplerate)
-    jobs, mode = build_qwen_jobs(audio, samplerate, duration, args)
     entries: list[SubtitleEntry] = []
     chunk_results: list[ChunkResult] = []
     raw_chunks: list[dict] = []
@@ -2279,8 +2317,7 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
 
     def run_jobs(job_list: list[ChunkJob], label: str, records: list | None = None) -> int:
         added = 0
-        for group_start in range(0, len(job_list), args.batch_size):
-            group = job_list[group_start : group_start + args.batch_size]
+        def infer(group):
             clips = [(audio[int(j.start * samplerate) : int(j.end * samplerate)], samplerate) for j in group]
             token_budget = qwen_batch_token_budget(group, args)
             original_max_tokens = getattr(model, "max_new_tokens", None)
@@ -2291,14 +2328,19 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
                 results = model.transcribe(
                     audio=clips,
                     context=context,
-                    language=[args.language] * len(clips),
+                    language=[qwen_aligner_language(args.language)] * len(clips),
                     return_time_stamps=not use_vad_only,
                 )
             finally:
                 if original_max_tokens is not None:
                     model.max_new_tokens = original_max_tokens
             elapsed = time.time() - t0
-            for job, result in zip(group, results):
+            return [(result, token_budget, elapsed) for result in results]
+
+        def record_results(done, outputs):
+            nonlocal added
+            group = job_list[done - len(outputs):done]
+            for job, (result, token_budget, elapsed) in zip(group, outputs):
                 text = str(result.text or "").strip()
                 # Drop context echoes (the model regurgitating the biasing prompt on
                 # near-silent clips) before they become spurious cues.
@@ -2358,13 +2400,17 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
                         recovery=recovery,
                     )
                 )
-            done = min(group_start + args.batch_size, len(job_list))
-            last_text = str(results[-1].text or "").strip()
+            last_text = str(result.text or "").strip()
             print(
                 f"[{label}] {done}/{len(job_list)} batch_elapsed={elapsed:.2f}s "
                 f"max_new_tokens={token_budget['batch_budget']} text={last_text[:60]}",
                 flush=True,
             )
+        run_resilient_batches(
+            job_list, args.batch_size, infer,
+            is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
+            clear_oom=torch.cuda.empty_cache, on_success=record_results, collect_outputs=False,
+        )
         return added
 
     main_records: list = []
@@ -2376,12 +2422,24 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
     if getattr(args, "stepdown", True) and mode in {"vad", "whisperseg"}:
         collapsed = [rec for rec in main_records if rec[2] == "COLLAPSED"]
         if collapsed:
-            drop = {id(e) for _, kept, _, _ in collapsed for e in kept}
-            entries[:] = [e for e in entries if id(e) not in drop]
-            for _, _, _, chunk_record in collapsed:
-                chunk_record["superseded_by_stepdown"] = True
             sub_jobs = reframe_collapsed_jobs(audio, samplerate, [rec[0] for rec in collapsed], args)
-            added = run_jobs(sub_jobs, "stepdown") if sub_jobs else 0
+            replacements = []
+            run_jobs(sub_jobs, "stepdown", records=replacements)
+            by_parent = [[] for _ in collapsed]
+            for sub, cues, _, raw_retry in replacements:
+                by_parent[sub.retry_parent].append((cues, raw_retry))
+            drop = set()
+            added = 0
+            for (_, original, _, record), retries in zip(collapsed, by_parent):
+                if retries and (not original or all(cues for cues, _ in retries)):
+                    drop.update(id(entry) for entry in original)
+                    record["superseded_by_stepdown"] = True
+                    added += sum(len(cues) for cues, _ in retries)
+                else:
+                    for cues, raw_retry in retries:
+                        drop.update(id(entry) for entry in cues)
+                        raw_retry["discarded_retry"] = True
+            entries[:] = [entry for entry in entries if id(entry) not in drop]
             stepdown_stats = {
                 "collapsed_jobs": len(collapsed),
                 "reframed_clips": len(sub_jobs),
@@ -2394,7 +2452,7 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
                 flush=True,
             )
 
-    entries.sort(key=lambda e: (e.start, e.end))
+    entries.sort(key=lambda e: e.start)
     raw = {
         "text_backend": "qwen",
         "vad_backend": getattr(args, "vad_backend", "whisperseg"),
@@ -2461,15 +2519,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # The shared parser still normalizes backend-dependent defaults after parsing;
     # both current top-level backends default to no WhisperSeg context expansion.
-    parser.set_defaults(whisperseg_context_mode=None)
+    parser.set_defaults(whisperseg_context_mode=None, text_backend=None, timestamp_mode=None)
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
-    normalize_runtime_args(args)
+    raw = json.loads(args.from_raw.read_text(encoding="utf-8")) if args.from_raw is not None else None
+    normalize_runtime_args(args, raw)
 
-    if args.from_raw is None:
+    if raw is None:
         if args.text_backend == "anime":
             if not Path(args.text_model).exists():
                 raise SystemExit(f"Missing anime-whisper model: {args.text_model}")
@@ -2480,8 +2539,7 @@ def main() -> None:
             raise SystemExit(f"Missing Qwen forced aligner: {args.forced_aligner}")
 
     started = time.time()
-    if args.from_raw is not None:
-        raw = json.loads(args.from_raw.read_text(encoding="utf-8"))
+    if raw is not None:
         entries = entries_from_raw(raw, args)
         chunk_results = []
         print(f"Replayed {len(raw['chunks'])} chunks from {args.from_raw}", flush=True)

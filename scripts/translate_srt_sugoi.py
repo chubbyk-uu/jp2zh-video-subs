@@ -9,7 +9,7 @@ from portable_runtime import prepare_llama_cuda_dependencies, project_root
 
 prepare_llama_cuda_dependencies(Path(__file__))
 
-from llama_cpp import Llama
+from translation_llm import TranslationContextOverflow, TranslationLlama as Llama, translate_chat
 
 from cli_config import add_dataclass_arguments, config_from_namespace
 from pipeline_configs import (
@@ -18,7 +18,7 @@ from pipeline_configs import (
     validate_translation_config,
 )
 from target_languages import TargetLanguage, resolve_translation_settings
-from translation_common import HISTORY_RESET_SECONDS, clean_translation, parse_srt, write_entry, write_translation_review
+from translation_common import HISTORY_RESET_SECONDS, clean_translation, is_short_vocalisation, parse_srt, write_entry, write_translation_review
 
 
 PROJECT_ROOT = project_root(Path(__file__))
@@ -59,20 +59,14 @@ def parse_numbered_output(raw: str, count: int) -> list[str] | None:
     return [found[index] for index in range(1, count + 1)]
 
 
-def completion(llm: Llama, user: str, max_tokens: int) -> str:
-    result = llm.create_chat_completion(
-        messages=[
+def completion(llm: Llama, user: str, max_tokens: int, *, temperature: float = 0.1) -> str:
+    return translate_chat(
+        llm, lambda _: [
             {"role": "system", "content": SUGOI_SYSTEM},
             {"role": "user", "content": user},
-        ],
-        max_tokens=max_tokens,
-        temperature=0.1,
-        top_k=40,
-        top_p=0.95,
-        min_p=0.05,
-        repeat_penalty=1.1,
-    )
-    return result["choices"][0]["message"]["content"].strip()
+        ], [], max_tokens=max_tokens, temperature=temperature, top_k=40, top_p=0.95,
+        min_p=0.05, repeat_penalty=1.1,
+    ).strip()
 
 
 def safe_translation(source: str, translated: str) -> bool:
@@ -83,7 +77,7 @@ def safe_translation(source: str, translated: str) -> bool:
     # very high runaway cap plus explicit repetition-loop detection here.
     if len(translated) > max(240, 10 * len(source) + 80):
         return False
-    return not any(re.search(r"(.{%d})\1{5,}" % size, translated) for size in range(1, 13))
+    return is_short_vocalisation(translated) or not any(re.search(r"(.{%d})\1{5,}" % size, translated) for size in range(1, 13))
 
 
 def translate_one(llm: Llama, source: str) -> str:
@@ -92,23 +86,34 @@ def translate_one(llm: Llama, source: str) -> str:
         "Translate only this Japanese subtitle into English:\n" + source,
     )
     for prompt in prompts:
-        translated = clean_translation(completion(llm, prompt, 512), line_separator=" ")
+        try:
+            translated = clean_translation(completion(llm, prompt, 512), line_separator=" ")
+        except TranslationContextOverflow:
+            translated = ""
         if safe_translation(source, translated):
             return translated
-    numbered = completion(llm, numbered_prompt([source]), 512)
+    try:
+        numbered = completion(llm, numbered_prompt([source]), 512, temperature=0.3)
+    except TranslationContextOverflow:
+        return translated
     lines = parse_numbered_output(numbered, 1)
-    if lines and safe_translation(source, lines[0]):
-        return lines[0]
+    candidate = clean_translation(lines[0], line_separator=" ") if lines else ""
+    if safe_translation(source, candidate):
+        return candidate
     # The caller records and marks an unresolved cue; model exceptions still propagate.
-    return lines[0] if lines else translated
+    return candidate or translated
 
 
 def translate_batch_checked(llm: Llama, sources: list[str]) -> list[str | None] | None:
-    raw = completion(llm, numbered_prompt(sources), min(2048, 160 * len(sources) + 256))
+    try:
+        raw = completion(llm, numbered_prompt(sources), min(2048, 160 * len(sources) + 256))
+    except TranslationContextOverflow:
+        return None
     lines = parse_numbered_output(raw, len(sources))
     if lines is None:
         return None
-    return [line if safe_translation(source, line) else None for source, line in zip(sources, lines)]
+    cleaned = [clean_translation(line, line_separator=" ") for line in lines]
+    return [line if safe_translation(source, line) else None for source, line in zip(sources, cleaned)]
 
 
 def translate_batch_adaptive(llm: Llama, sources: list[str]) -> list[str | None]:
@@ -129,6 +134,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--n-gpu-layers", type=int, default=-1)
+    parser.add_argument("--flash-attn", action="store_true", help="Enable llama.cpp flash attention")
+    parser.add_argument("--seed", type=int, default=42)
     add_dataclass_arguments(parser, SugoiTranslateConfig)
     return parser
 
@@ -147,7 +154,7 @@ def main() -> None:
     entries = parse_srt(args.input)
     if args.limit:
         entries = entries[: args.limit]
-    llm = Llama(model_path=str(args.model_path), n_ctx=4096, n_gpu_layers=args.n_gpu_layers, seed=42, verbose=False)
+    llm = Llama(model_path=str(args.model_path), n_ctx=4096, n_gpu_layers=args.n_gpu_layers, seed=args.seed, flash_attn=args.flash_attn, verbose=False)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fallback_slots = 0

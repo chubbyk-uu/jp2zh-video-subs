@@ -628,3 +628,73 @@ def test_controller_reads_structured_events_and_clears_offline_flags(tmp_path):
         }
     ]
     assert "diagnostic line" in "".join(logs)
+
+
+def test_cancel_timer_targets_only_the_original_download(monkeypatch):
+    from PySide6.QtCore import QProcess
+
+    application()
+    controller = ModelDownloadController()
+    callbacks = []
+
+    class Process:
+        killed = False
+
+        def state(self):
+            return QProcess.ProcessState.Running
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            self.killed = True
+
+    monkeypatch.setattr(QTimer, "singleShot", lambda delay, callback: callbacks.append(callback))
+    controller.process = Process()
+    controller.cancel()
+    controller.process = Process()
+    callbacks.pop()()
+    assert not controller.process.killed
+
+
+def test_controller_sends_cancel_file_and_can_immediately_restart(tmp_path):
+    app = application()
+    script = tmp_path / "fake_download.py"
+    script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "path = Path(sys.argv[sys.argv.index('--cancel-file') + 1])\n"
+        "if '--force' in sys.argv:\n"
+        "    print('{\"type\": \"ready\"}', flush=True)\n"
+        "    while not path.exists(): time.sleep(0.01)\n"
+        "    print('{\"type\": \"cooperative_cancel\"}', flush=True)\n"
+        "    raise SystemExit(130)\n"
+        "time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+    loop = QEventLoop()
+    controller = ModelDownloadController(download_script=script)
+    events = []
+    results = []
+
+    def on_event(event):
+        events.append(event["type"])
+        if event["type"] == "ready":
+            controller.cancel()
+
+    def on_finished(success, cancelled):
+        results.append((success, cancelled))
+        if len(results) == 1:
+            controller.start(["whisperseg"], "official", tmp_path)
+        else:
+            loop.quit()
+
+    controller.event_received.connect(on_event)
+    controller.finished.connect(on_finished)
+    controller.start(["whisperseg"], "official", tmp_path, force=True)
+    QTimer.singleShot(5000, loop.quit)
+    loop.exec()
+    assert events == ["ready", "cooperative_cancel"]
+    assert results == [(False, True), (True, False)]
+    assert not controller.is_running
+    app.processEvents()

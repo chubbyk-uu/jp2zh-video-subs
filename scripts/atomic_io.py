@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Iterator, TextIO
 
@@ -27,3 +28,13 @@ def atomic_text_writer(path: Path, encoding: str = "utf-8") -> Iterator[TextIO]:
 def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
     with atomic_text_writer(path, encoding) as output:
         output.write(content)
+
+def atomic_copy_file(source: Path, destination: Path) -> None:
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=destination.name + ".",
+                                     suffix=".part", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        shutil.copy2(source, temporary)
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)

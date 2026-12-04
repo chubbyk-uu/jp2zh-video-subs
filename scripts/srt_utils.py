@@ -17,7 +17,7 @@ def compact_text(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
-DISPLAY_WRAP_PUNCTUATION = frozenset("。？！.!?")
+DISPLAY_WRAP_PUNCTUATION = frozenset("。？！.!?，、,")
 
 
 def wrap_display_text(text: str, max_chars: int) -> str:
@@ -36,7 +36,11 @@ def wrap_display_text(text: str, max_chars: int) -> str:
             continue
         seen += 1
         if char in DISPLAY_WRAP_PUNCTUATION and 0 < seen < len(visible_positions):
-            candidates.append((abs(seen - midpoint), idx))
+            end = idx + 1
+            while end < len(normalized) and normalized[end] in "”’」』）】":
+                end += 1
+            if normalized[end:].strip():
+                candidates.append((abs(seen + end - idx - 1 - midpoint), end - 1))
     if not candidates:
         return normalized
     _, split_at = min(candidates, key=lambda item: (item[0], item[1]))
@@ -66,7 +70,7 @@ def count_overlong_srt_lines(path: Path, max_chars: int) -> int:
     """Count subtitle cues that still exceed a preferred line length after wrapping."""
     if max_chars <= 0:
         return 0
-    content = path.read_text(encoding="utf-8")
+    content = path.read_text(encoding="utf-8-sig")
     count = 0
     for block in re.split(r"\n\s*\n", content.strip()):
         lines = block.splitlines()
@@ -79,7 +83,7 @@ def wrap_srt_display_file(path: Path, max_chars: int, target_language: str = "zh
     """Apply punctuation-based two-line display wrapping to an SRT in place."""
     if max_chars <= 0:
         return 0
-    content = path.read_text(encoding="utf-8")
+    content = path.read_text(encoding="utf-8-sig")
     trailing_newline = "\n" if content.endswith("\n") else ""
     blocks = re.split(r"\n\s*\n", content.strip())
     wrapped = 0
@@ -114,7 +118,7 @@ def parse_time(value: str) -> float:
 
 
 def srt_time(seconds: float) -> str:
-    milliseconds = int(round(seconds * 1000))
+    milliseconds = int(round(max(0.0, seconds) * 1000))
     hours, remainder = divmod(milliseconds, 3_600_000)
     minutes, remainder = divmod(remainder, 60_000)
     secs, millis = divmod(remainder, 1000)
@@ -122,12 +126,7 @@ def srt_time(seconds: float) -> str:
 
 
 def format_time(seconds: float) -> str:
-    seconds = max(0.0, seconds)
-    hours = int(seconds // 3600)
-    seconds -= hours * 3600
-    minutes = int(seconds // 60)
-    seconds -= minutes * 60
-    return f"{hours:02}:{minutes:02}:{seconds:06.3f}"
+    return srt_time(seconds).replace(",", ".")
 
 
 def merge_intervals(intervals: list[Interval]) -> list[Interval]:

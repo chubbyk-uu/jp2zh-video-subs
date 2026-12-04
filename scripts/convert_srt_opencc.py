@@ -24,7 +24,7 @@ def convert_srt_text(content: str, converter) -> str:
 def convert_srt(source: Path, output: Path, config: str = "s2t") -> None:
     from opencc import OpenCC
 
-    result = convert_srt_text(source.read_text(encoding="utf-8"), OpenCC(config))
+    result = convert_srt_text(source.read_text(encoding="utf-8-sig"), OpenCC(config))
     atomic_write_text(output, result)
 
 

@@ -255,7 +255,8 @@ def cleanup_redundant_model_partials(
         ):
             continue
         if (
-            payload.get("repo_id") != spec.repo_id
+            payload.get("force_refresh")
+            or payload.get("repo_id") != spec.repo_id
             or payload.get("revision") != spec.revision
             or payload.get("filename") != filename
             or expected_size <= 0

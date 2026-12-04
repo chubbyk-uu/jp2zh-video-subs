@@ -1138,7 +1138,7 @@ def test_build_qwen_command_asr_anime_legacy_alias_yields_to_anime_prefix(tmp_pa
     assert cmd[cmd.index("--timestamp-mode") + 1] == "vad_only"
 
 
-def test_build_quality_command_asr_anime_uses_whisperseg_backend(tmp_path):
+def test_build_quality_command_asr_anime_prefers_metadata_and_configures_whisperseg_fallback(tmp_path):
     import argparse
 
     from video_to_zh_srt import build_quality_command
@@ -1155,7 +1155,7 @@ def test_build_quality_command_asr_anime_uses_whisperseg_backend(tmp_path):
         tmp_path / "in.ja.srt.meta.json",
     )
 
-    assert cmd[cmd.index("--vad-backend") + 1] == "whisperseg"
+    assert cmd[cmd.index("--vad-backend") + 1] == "auto"
     assert cmd[cmd.index("--whisperseg-model") + 1] == "models/whisperseg/model.onnx"
     assert cmd[cmd.index("--whisperseg-hard-max-speech") + 1] == "8.0"
     assert cmd[cmd.index("--whisperseg-soft-split-lookback") + 1] == "1.0"

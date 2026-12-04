@@ -25,6 +25,7 @@ prepare_onnx_cuda_dependencies(Path(__file__))
 
 _SAMPLE_RATE = 16000
 _FRAME_MS = 20
+_FRAME_SAMPLES = _SAMPLE_RATE * _FRAME_MS // 1000
 _CHUNK_MS = 30000
 
 # Upstream provenance only — NOT used at runtime. Unlike WhisperJAV (which downloads
@@ -61,6 +62,8 @@ class SpeechSegment:
     # Why this speech segment ended before padding. This is diagnostic metadata:
     # the timing state machine and its output spans remain unchanged.
     end_reason: str = "unknown"
+    speech_start: float | None = None
+    speech_end: float | None = None
 
 
 class SpeechGroup(list[SpeechSegment]):
@@ -98,7 +101,10 @@ def group_segments(
     groups: List[SpeechGroup] = [SpeechGroup()]
     for i, seg in enumerate(segments):
         if i > 0:
-            gap = seg.start - segments[i - 1].end
+            previous = segments[i - 1]
+            start = seg.start if seg.speech_start is None else seg.speech_start
+            end = previous.end if previous.speech_end is None else previous.speech_end
+            gap = start - end
             would_exceed = bool(groups[-1]) and (seg.end - groups[-1][0].start) > max_group_duration_s
             if gap > chunk_threshold_s or would_exceed:
                 # A segment-level max split is stronger evidence than the later
@@ -211,14 +217,17 @@ class WhisperSegVAD:
         """Full audio -> per-frame speech probabilities (sequential 30s chunks)."""
         if audio.dtype != np.float32:
             audio = audio.astype(np.float32)
+        from scipy.special import expit
+
         probs: List[np.ndarray] = []
         for i in range(0, len(audio), self._chunk_samples):
             chunk = audio[i : i + self._chunk_samples]
+            frames = (len(chunk) + _FRAME_SAMPLES - 1) // _FRAME_SAMPLES
             if len(chunk) < self._chunk_samples:
                 chunk = np.pad(chunk, (0, self._chunk_samples - len(chunk)))
             feats = self._fe(chunk, sampling_rate=_SAMPLE_RATE, return_tensors="np").input_features
             logits = self._session.run(self._outputs, {self._input: feats})[0][0]
-            probs.append(1.0 / (1.0 + np.exp(-logits)))
+            probs.append(expit(logits[:frames]))
         return np.concatenate(probs) if probs else np.zeros(0, dtype=np.float32)
 
     def _natural_speeches(
@@ -257,7 +266,7 @@ class WhisperSegVAD:
                         cur["end_reason"] = "silence"
                         speeches.append(cur)
                     cur, triggered, temp_end = {}, False, 0
-            elif prob >= thr and temp_end:
+            elif temp_end:
                 temp_end = 0
         if triggered and "start" in cur:
             cur["end"] = len(probs)
@@ -374,19 +383,16 @@ class WhisperSegVAD:
         if not legacy:
             speeches = self._split_natural_speeches(speeches, probs, min_speech)
 
-        for idx, s in enumerate(speeches):  # overlap-prevented padding
-            s["start"] = max(speeches[idx - 1]["end"], s["start"] - pad) if idx else max(0, s["start"] - pad)
-            if idx < len(speeches) - 1:
-                s["end"] = min(speeches[idx + 1]["start"], s["end"] + pad)
-            else:
-                s["end"] = min(len(probs), s["end"] + pad)
-
         out: List[SpeechSegment] = []
-        for s in speeches:
-            st = s["start"] * fm / 1000.0
-            en = min(s["end"] * fm / 1000.0, audio_dur)
+        for idx, speech in enumerate(speeches):
+            start, end = speech["start"], speech["end"]
+            left = (speeches[idx - 1]["end"] + start) // 2 if idx else 0
+            right = (end + speeches[idx + 1]["start"]) // 2 if idx + 1 < len(speeches) else len(probs)
+            st = max(left, start - pad) * fm / 1000.0
+            en = min(min(right, end + pad) * fm / 1000.0, audio_dur)
             if en > st:
-                out.append(SpeechSegment(st, en, str(s.get("end_reason", "unknown"))))
+                out.append(SpeechSegment(st, en, str(speech.get("end_reason", "unknown")),
+                                         start * fm / 1000.0, min(end * fm / 1000.0, audio_dur)))
         return out
 
     def segment(self, audio: np.ndarray, sample_rate: int = _SAMPLE_RATE) -> List[List[SpeechSegment]]:

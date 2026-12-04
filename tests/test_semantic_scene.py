@@ -19,16 +19,9 @@ def test_real_feature_blocks_use_audio_offsets_and_trim_short_tail():
 
 
 def test_two_hour_timeline_has_no_accumulated_block_drift(monkeypatch):
-    import librosa
-
     # Keep real framing arithmetic but avoid two hours of feature computation.
-    def features(rows):
-        return lambda *, y, **kwargs: np.zeros((rows, 1 + len(y) // 512))
-
-    for name, rows in (("mfcc", 13), ("rms", 1), ("zero_crossing_rate", 1),
-                       ("spectral_contrast", 7), ("chroma_stft", 12)):
-        monkeypatch.setattr(librosa.feature, name, features(rows))
-    monkeypatch.setattr(librosa.feature, "delta", lambda x: x)
+    monkeypatch.setattr("semantic_scene._block_features",
+                        lambda y, sr: np.zeros((36, 1 + len(y) // 512)))
     audio = np.broadcast_to(np.float32(0), (7200 * 16000 + 1,))
     matrix, times = _extract_features(audio, 16000)
     assert matrix.shape[1] == len(times)
@@ -45,3 +38,12 @@ def test_scene_coverage_handles_empty_and_short_audio(samples):
     assert scenes[0][0] == 0.0
     assert scenes[-1][1] == pytest.approx(samples / 16000, abs=0.001)
     assert all(a[1] == b[0] for a, b in zip(scenes, scenes[1:]))
+
+
+def test_long_constant_scene_split_with_contiguous_coverage(monkeypatch):
+    times = np.arange(0, 180, 0.5)
+    monkeypatch.setattr("semantic_scene._extract_features", lambda *args: (np.zeros((36, len(times))), times))
+    scenes = detect_scenes(np.zeros(180), sr=1, max_dur=48)
+    assert scenes[0][0] == 0 and scenes[-1][1] == 180
+    assert all(0 < end - start <= 48 for start, end in scenes)
+    assert all(left[1] == right[0] for left, right in zip(scenes, scenes[1:]))
