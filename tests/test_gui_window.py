@@ -247,15 +247,18 @@ def test_translation_batch_is_disabled_for_sakura(tmp_path):
 
 
 def test_target_language_switches_translator_and_restores_chinese_choice(tmp_path):
+    from PySide6.QtGui import QFont
+
     application()
     window = MainWindow(settings=window_settings(tmp_path))
     try:
-        chosen_zh_font = (
-            window.font_combo.itemText(window.font_combo.count() - 1)
+        candidate_font = (
+            window.font_combo.itemText(0)
             if window.font_combo.count() > 0
             else window.font_combo.currentFont().family()
         )
-        window.font_combo.setCurrentText(chosen_zh_font)
+        window.font_combo.setCurrentFont(QFont(candidate_font))
+        chosen_zh_font = window.font_combo.currentFont().family()
         initial_ja_font = window.ja_font_combo.currentFont().family()
         window.translator_combo.setCurrentIndex(window.translator_combo.findData(TranslatorPreset.SAKURA.value))
         window.batch_spin.setValue(7)
