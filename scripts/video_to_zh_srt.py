@@ -1940,6 +1940,15 @@ def main() -> None:
                 review_count = int(review.get("review_count", 0))
                 if review_count:
                     outputs["review"] = translation_review_path(job.output)
+                target_lang = getattr(args, "target_language", TargetLanguage.SIMPLIFIED_CHINESE.value)
+                terms_base = (
+                    job.job_dir / f"{job.video.stem}.zh-s.srt"
+                    if target_lang == TargetLanguage.TRADITIONAL_CHINESE.value
+                    else job.output
+                )
+                terms_path = terms_base.with_suffix(".terms.txt")
+                if terms_path.is_file():
+                    outputs["terms"] = terms_path
                 events.emit("job_completed", outputs=outputs, review_count=review_count, **job_fields)
 
         try:

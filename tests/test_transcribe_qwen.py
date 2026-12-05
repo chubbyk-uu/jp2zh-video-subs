@@ -904,7 +904,8 @@ def test_semantic_scene_reconciliation_deduplicates_overlapping_detection():
     )
 
     assert len(groups) == 1
-    assert [(seg.start, seg.end) for seg in groups[0]] == pytest.approx([(9.70, 10.30)])
+    assert len(groups[0]) == 1
+    assert (groups[0][0].start, groups[0][0].end) == pytest.approx((9.70, 10.30))
 
 
 def test_semantic_scene_reconciliation_unions_complementary_fragments():
@@ -915,7 +916,8 @@ def test_semantic_scene_reconciliation_unions_complementary_fragments():
     )
 
     assert len(groups) == 1
-    assert [(seg.start, seg.end) for seg in groups[0]] == pytest.approx([(9.60, 10.40)])
+    assert len(groups[0]) == 1
+    assert (groups[0][0].start, groups[0][0].end) == pytest.approx((9.60, 10.40))
 
 
 def test_semantic_scene_reconciliation_keeps_one_sided_weak_detection_unchanged():
@@ -1084,7 +1086,8 @@ def test_whisperseg_context_none_does_not_add_scene_padding_to_qwen_job(monkeypa
 
     assert len(jobs) == 1
     assert (jobs[0].start, jobs[0].end) == pytest.approx((5.0, 6.0))
-    assert [(r.start, r.end) for r in jobs[0].speech] == pytest.approx([(0.0, 1.0)])
+    assert len(jobs[0].speech) == 1
+    assert (jobs[0].speech[0].start, jobs[0].speech[0].end) == pytest.approx((0.0, 1.0))
 
 
 def test_qwen_vad_only_rejects_whisperseg_context_merge():

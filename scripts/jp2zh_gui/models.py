@@ -362,3 +362,76 @@ def unavailable_model_states(
         if (state := model_install_state(spec, project_root))
         != ModelInstallState.INSTALLED
     }
+
+
+def task_report_paths(task: GuiTask) -> tuple[Path | None, Path | None]:
+    """Return existing (review_json_path, terms_txt_path) for a task, if any."""
+    srt = task.outputs.get("srt")
+    review = task.outputs.get("review")
+    if review is None and srt is not None:
+        review = srt.with_suffix(".review.json")
+    terms = task.outputs.get("terms")
+    if terms is None and srt is not None:
+        terms = srt.with_suffix(".terms.txt")
+    return (
+        review if review is not None and review.is_file() else None,
+        terms if terms is not None and terms.is_file() else None,
+    )
+
+
+def serialize_pending_queue(tasks: Iterable[GuiTask]) -> list[dict[str, str]]:
+    """Serialize unfinished/retryable tasks for persistence across GUI restarts."""
+    items: list[dict[str, str]] = []
+    for task in tasks:
+        if task.status == TaskStatus.COMPLETED:
+            continue
+        status = TaskStatus.WAITING if task.status == TaskStatus.RUNNING else task.status
+        items.append({
+            "video": str(task.video),
+            "status": status.value,
+            "error": task.error if status == TaskStatus.FAILED else "",
+        })
+    return items
+
+
+def deserialize_pending_queue(
+    raw: object,
+    *,
+    rebase_from: Path | str | None = None,
+    rebase_to: Path | str | None = None,
+) -> list[GuiTask]:
+    """Restore persisted unfinished tasks whose source video files still exist."""
+    if not isinstance(raw, list):
+        return []
+    from portable_runtime import rebase_portable_path
+
+    restored: list[GuiTask] = []
+    seen: set[str] = set()
+    allowed_statuses = {
+        TaskStatus.WAITING.value: TaskStatus.WAITING,
+        TaskStatus.FAILED.value: TaskStatus.FAILED,
+        TaskStatus.CANCELLED.value: TaskStatus.CANCELLED,
+    }
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        raw_video = item.get("video")
+        if not isinstance(raw_video, str) or not raw_video.strip():
+            continue
+        video = (
+            rebase_portable_path(raw_video, rebase_from, rebase_to)
+            if rebase_from and rebase_to
+            else Path(raw_video)
+        )
+        video = video.expanduser()
+        if not video.is_file():
+            continue
+        video = video.resolve()
+        key = os.path.normcase(str(video))
+        if key in seen:
+            continue
+        seen.add(key)
+        status = allowed_statuses.get(str(item.get("status") or ""), TaskStatus.WAITING)
+        error = str(item.get("error") or "") if status == TaskStatus.FAILED else ""
+        restored.append(GuiTask(video=video, status=status, error=error))
+    return restored

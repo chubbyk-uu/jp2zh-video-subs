@@ -66,8 +66,11 @@ from .models import (
     TaskStatus,
     TranslatorPreset,
     TargetLanguage,
+    deserialize_pending_queue,
     discover_dropped_videos,
     missing_model_files,
+    serialize_pending_queue,
+    task_report_paths,
     unavailable_model_states,
 )
 from .process_utils import hide_windows_console
@@ -475,6 +478,144 @@ class AdvancedSettingsDialog(QDialog):
             self._refresh_colour_button(self.colour_edits[key], self.colour_buttons[key])
 
 
+class TaskReportDialog(QDialog):
+    """Modal viewer for a task's translation review (.review.json) and terminology report (.terms.txt)."""
+
+    def __init__(
+        self,
+        video_name: str,
+        review_path: Path | None,
+        terms_path: Path | None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.review_path = review_path
+        self.terms_path = terms_path
+        self.setMinimumSize(760, 460)
+        self.resize(860, 540)
+        self.setWindowTitle(self.tr("Subtitle reports — {video}").format(video=video_name))
+
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget(self)
+        layout.addWidget(self.tabs, 1)
+
+        # Tab 1: translation review
+        review_page = QWidget(self)
+        review_layout = QVBoxLayout(review_page)
+        self.review_summary = QLabel(review_page)
+        self.review_summary.setWordWrap(True)
+        review_layout.addWidget(self.review_summary)
+        self.review_table = QTableWidget(0, 5, review_page)
+        self.review_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.review_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.review_table.horizontalHeader().setStretchLastSection(True)
+        self.review_table.setHorizontalHeaderLabels([
+            self.tr("#"),
+            self.tr("Time"),
+            self.tr("Japanese"),
+            self.tr("Output"),
+            self.tr("Issues"),
+        ])
+        review_layout.addWidget(self.review_table, 1)
+        self.tabs.addTab(review_page, self.tr("Translation review"))
+
+        # Tab 2: terminology report
+        terms_page = QWidget(self)
+        terms_layout = QVBoxLayout(terms_page)
+        self.terms_path_label = QLabel(terms_page)
+        self.terms_path_label.setWordWrap(True)
+        terms_layout.addWidget(self.terms_path_label)
+        self.terms_edit = QPlainTextEdit(terms_page)
+        self.terms_edit.setReadOnly(True)
+        terms_layout.addWidget(self.terms_edit, 1)
+        self.tabs.addTab(terms_page, self.tr("Terminology report"))
+
+        # Buttons
+        buttons = QHBoxLayout()
+        self.open_folder_button = QPushButton(self.tr("Open report folder"), self)
+        self.open_folder_button.clicked.connect(self._open_report_folder)
+        self.close_button = QPushButton(self.tr("Close"), self)
+        self.close_button.clicked.connect(self.accept)
+        buttons.addWidget(self.open_folder_button)
+        buttons.addStretch()
+        buttons.addWidget(self.close_button)
+        layout.addLayout(buttons)
+
+        self._load_reports()
+        if self.review_path is None and self.terms_path is not None:
+            self.tabs.setCurrentIndex(1)
+
+    def _load_reports(self) -> None:
+        if self.review_path is not None and self.review_path.is_file():
+            try:
+                data = json.loads(self.review_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                self.review_summary.setText(
+                    self.tr("Could not read review report: {error}").format(error=exc)
+                )
+            else:
+                cues = data.get("cues") if isinstance(data, dict) else []
+                cues = cues if isinstance(cues, list) else []
+                count = int(data.get("review_count", len(cues))) if isinstance(data, dict) else len(cues)
+                if count:
+                    self.review_summary.setText(
+                        self.tr("{count} cues flagged for review — {path}").format(
+                            count=count, path=self.review_path
+                        )
+                    )
+                else:
+                    self.review_summary.setText(
+                        self.tr("No cues flagged for review — {path}").format(path=self.review_path)
+                    )
+                self.review_table.setRowCount(len(cues))
+                for row, cue in enumerate(cues):
+                    if not isinstance(cue, dict):
+                        continue
+                    issues = cue.get("issues") or []
+                    issue_text = ", ".join(str(x) for x in issues) if isinstance(issues, list) else str(issues)
+                    action = str(cue.get("action") or "")
+                    reason = f"{issue_text} ({action})" if issue_text and action else (issue_text or action)
+                    values = (
+                        str(cue.get("id") or ""),
+                        str(cue.get("time") or ""),
+                        str(cue.get("source") or ""),
+                        str(cue.get("output") if cue.get("output") is not None else cue.get("candidate") or ""),
+                        reason,
+                    )
+                    for col, text in enumerate(values):
+                        item = QTableWidgetItem(text)
+                        item.setToolTip(text)
+                        self.review_table.setItem(row, col, item)
+                self.review_table.resizeColumnsToContents()
+        else:
+            self.review_summary.setText(self.tr("No translation review report available for this task."))
+
+        if self.terms_path is not None and self.terms_path.is_file():
+            self.terms_path_label.setText(str(self.terms_path))
+            try:
+                self.terms_edit.setPlainText(self.terms_path.read_text(encoding="utf-8"))
+            except OSError as exc:
+                self.terms_edit.setPlainText(
+                    self.tr("Could not read terminology report: {error}").format(error=exc)
+                )
+        else:
+            self.terms_path_label.setText(self.tr("No terminology report available for this task."))
+            self.terms_edit.setPlainText("")
+
+        self.open_folder_button.setEnabled(self._active_report_folder() is not None)
+
+    def _active_report_folder(self) -> Path | None:
+        preferred = self.review_path if self.tabs.currentIndex() == 0 else self.terms_path
+        fallback = self.terms_path if self.tabs.currentIndex() == 0 else self.review_path
+        target = preferred or fallback
+        return target.parent if target is not None and target.parent.exists() else None
+
+    def _open_report_folder(self) -> None:
+        folder = self._active_report_folder()
+        if folder is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+
 class MainWindow(QMainWindow):
     UI_SETTINGS_VERSION = 3
     DEFAULT_WINDOW_WIDTH = 1280
@@ -556,6 +697,7 @@ class MainWindow(QMainWindow):
         self.task_table.horizontalHeader().setStretchLastSection(True)
         self.task_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.task_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.task_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.task_table.verticalHeader().setDefaultSectionSize(31)
         input_layout.addWidget(self.task_table)
         queue_buttons = QHBoxLayout()
@@ -963,6 +1105,8 @@ class MainWindow(QMainWindow):
         self.retry_button.clicked.connect(self._retry_failed)
         self.remove_button.clicked.connect(self._remove_selected)
         self.clear_button.clicked.connect(self._clear_tasks)
+        self.task_table.customContextMenuRequested.connect(self._show_task_context_menu)
+        self.task_table.cellDoubleClicked.connect(self._task_row_double_clicked)
         self.output_browse.clicked.connect(lambda: self._choose_directory(self.output_edit))
         self.work_browse.clicked.connect(lambda: self._choose_directory(self.work_edit))
         self.start_button.clicked.connect(self._start)
@@ -1117,6 +1261,8 @@ class MainWindow(QMainWindow):
             existing.add(os.path.normcase(video))
             self._append_task_row(task)
             added += 1
+        if added:
+            self._save_queue_state()
         return added
 
     def _task_status_text(self, task: GuiTask) -> str:
@@ -1211,6 +1357,8 @@ class MainWindow(QMainWindow):
             self.current_label.setText(self.tr("{video} — {status}").format(video=task.video.name, status=task_text))
         elif task.status == TaskStatus.FAILED:
             self.log_toggle.setChecked(True)
+        if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+            self._save_queue_state()
         self._update_retry_button()
 
     def _choose_files(self) -> None:
@@ -1325,8 +1473,84 @@ class MainWindow(QMainWindow):
         if self.tasks:
             total = sum(task.progress_percent for task in self.tasks)
             self.overall_progress.setValue(round(total / len(self.tasks)))
+        self._save_queue_state()
         self._update_retry_button()
         return len(targets)
+
+    def _open_task_report(self, row: int) -> bool:
+        if not (0 <= row < len(self.tasks)):
+            return False
+        task = self.tasks[row]
+        review_path, terms_path = task_report_paths(task)
+        if review_path is None and terms_path is None:
+            return False
+        dialog = TaskReportDialog(task.video.name, review_path, terms_path, self)
+        dialog.exec()
+        return True
+
+    def _task_row_double_clicked(self, row: int, _column: int) -> None:
+        self._open_task_report(row)
+
+    def _show_task_context_menu(self, pos: QPoint) -> None:
+        item = self.task_table.itemAt(pos)
+        if item is None:
+            return
+        row = item.row()
+        if not (0 <= row < len(self.tasks)):
+            return
+        task = self.tasks[row]
+        review_path, terms_path = task_report_paths(task)
+        output = task.outputs.get("ass") or task.outputs.get("srt")
+
+        menu = QMenu(self)
+        report_action = menu.addAction(self.tr("View review / terms report…"))
+        report_action.setEnabled(review_path is not None or terms_path is not None)
+        report_action.triggered.connect(lambda _checked=False, r=row: self._open_task_report(r))
+
+        open_output_action = menu.addAction(self.tr("Open task output folder"))
+        open_output_action.setEnabled(output is not None and output.parent.exists())
+        open_output_action.triggered.connect(
+            lambda _checked=False, folder=(output.parent if output is not None else None): (
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))) if folder is not None else None
+            )
+        )
+
+        menu.addSeparator()
+        retry_action = menu.addAction(self.tr("Retry task"))
+        retry_action.setEnabled(
+            not self.controller.is_running and task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED)
+        )
+        retry_action.triggered.connect(lambda _checked=False, r=row: self._retry_single_row(r))
+
+        remove_action = menu.addAction(self.tr("Remove from list"))
+        remove_action.setEnabled(not self.controller.is_running)
+        remove_action.triggered.connect(lambda _checked=False, r=row: self._remove_single_row(r))
+
+        menu.exec(self.task_table.viewport().mapToGlobal(pos))
+
+    def _retry_single_row(self, row: int) -> None:
+        if self.controller.is_running or not (0 <= row < len(self.tasks)):
+            return
+        task = self.tasks[row]
+        if task.status not in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+            return
+        task.reset_for_retry()
+        self._update_task_row(task)
+        if self.tasks:
+            total = sum(item.progress_percent for item in self.tasks)
+            self.overall_progress.setValue(round(total / len(self.tasks)))
+        self._save_queue_state()
+        self._update_retry_button()
+
+    def _remove_single_row(self, row: int) -> None:
+        if self.controller.is_running or not (0 <= row < len(self.tasks)):
+            return
+        task = self.tasks.pop(row)
+        self.task_table.removeRow(row)
+        self._rows_by_id.pop(task.task_id, None)
+        self._rebuild_row_map()
+        self._save_queue_state()
+        self._update_retry_button()
 
     def _remove_selected(self) -> None:
         if self.controller.is_running:
@@ -1337,6 +1561,7 @@ class MainWindow(QMainWindow):
             self.task_table.removeRow(row)
             self._rows_by_id.pop(task.task_id, None)
         self._rebuild_row_map()
+        self._save_queue_state()
         self._update_retry_button()
 
     def _clear_tasks(self) -> None:
@@ -1346,6 +1571,7 @@ class MainWindow(QMainWindow):
         self._rows_by_id.clear()
         self.task_table.setRowCount(0)
         self.overall_progress.setValue(0)
+        self._save_queue_state()
         self._update_retry_button()
 
     def _rebuild_row_map(self) -> None:
@@ -1685,6 +1911,33 @@ class MainWindow(QMainWindow):
         elif sys.platform == "win32":
             self._centre_on_primary_screen()
         self.log_edit.setVisible(self.settings.value("show_log", True, bool))
+        self._restore_queue_state(defaults)
+
+    def _save_queue_state(self) -> None:
+        payload = serialize_pending_queue(self.tasks)
+        self.settings.setValue("pending_queue", json.dumps(payload, ensure_ascii=False))
+
+    def _restore_queue_state(self, defaults: GuiConfig) -> None:
+        raw_text = self.settings.value("pending_queue", "", str)
+        if not raw_text:
+            return
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return
+        rebase_from: str | None = None
+        rebase_to: Path | None = None
+        if portable_config_path() is not None:
+            previous_root = self.settings.value("portable_root", "", str)
+            if previous_root:
+                rebase_from = previous_root
+                rebase_to = defaults.output_dir.parent
+        restored = deserialize_pending_queue(parsed, rebase_from=rebase_from, rebase_to=rebase_to)
+        for task in restored:
+            self.tasks.append(task)
+            self._append_task_row(task)
+            if task.status != TaskStatus.WAITING:
+                self._update_task_row(task)
 
     def _centre_on_primary_screen(self) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -1741,6 +1994,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("ui_settings_version", self.UI_SETTINGS_VERSION)
         if portable_config_path() is not None:
             self.settings.setValue("portable_root", str(GuiConfig().output_dir.parent))
+        self._save_queue_state()
 
     @staticmethod
     def _set_combo_value(combo: QComboBox, value: str) -> None:
@@ -1773,6 +2027,7 @@ class MainWindow(QMainWindow):
         event.accept()
 
     def _queue_finished(self) -> None:
+        self._save_queue_state()
         self.current_label.setText(self.tr("Queue finished"))
         if self._close_when_finished:
             self._close_when_finished = False

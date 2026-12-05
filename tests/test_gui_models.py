@@ -204,3 +204,51 @@ def test_gui_config_resolves_relative_glossary_path_for_subprocess(tmp_path, mon
     assert config.validate() == []
     command = config.build_command(Path("a.mp4"), Path("events"), Path("cancel"))
     assert command[command.index("--glossary") + 1] == str(glossary.resolve())
+
+
+def test_task_report_paths_resolves_explicit_and_sibling_reports(tmp_path):
+    from jp2zh_gui.models import task_report_paths
+
+    srt = tmp_path / "sample.zh-s.srt"
+    review = tmp_path / "sample.zh-s.review.json"
+    terms = tmp_path / "sample.zh-s.terms.txt"
+    srt.write_text("", encoding="utf-8")
+    review.write_text('{"review_count": 1, "cues": []}', encoding="utf-8")
+    terms.write_text("Terminology review report\n", encoding="utf-8")
+
+    task = GuiTask(tmp_path / "sample.mp4", outputs={"srt": srt})
+    assert task_report_paths(task) == (review, terms)
+
+    explicit_terms = tmp_path / "custom.terms.txt"
+    explicit_terms.write_text("Custom\n", encoding="utf-8")
+    task_explicit = GuiTask(tmp_path / "sample.mp4", outputs={"srt": srt, "terms": explicit_terms})
+    assert task_report_paths(task_explicit) == (review, explicit_terms)
+
+
+def test_pending_queue_serialization_skips_completed_and_missing_videos(tmp_path):
+    from jp2zh_gui.models import deserialize_pending_queue, serialize_pending_queue
+
+    v_wait = tmp_path / "wait.mp4"
+    v_run = tmp_path / "run.mp4"
+    v_fail = tmp_path / "fail.mp4"
+    v_done = tmp_path / "done.mp4"
+    v_gone = tmp_path / "gone.mp4"
+    for p in (v_wait, v_run, v_fail, v_done):
+        p.touch()
+
+    tasks = [
+        GuiTask(v_wait, status=TaskStatus.WAITING),
+        GuiTask(v_run, status=TaskStatus.RUNNING),
+        GuiTask(v_fail, status=TaskStatus.FAILED, error="oom"),
+        GuiTask(v_done, status=TaskStatus.COMPLETED),
+        GuiTask(v_gone, status=TaskStatus.CANCELLED),
+    ]
+    serialized = serialize_pending_queue(tasks)
+    assert [item["status"] for item in serialized] == ["waiting", "waiting", "failed", "cancelled"]
+
+    restored = deserialize_pending_queue(serialized)
+    assert [(t.video, t.status, t.error) for t in restored] == [
+        (v_wait.resolve(), TaskStatus.WAITING, ""),
+        (v_run.resolve(), TaskStatus.WAITING, ""),
+        (v_fail.resolve(), TaskStatus.FAILED, "oom"),
+    ]

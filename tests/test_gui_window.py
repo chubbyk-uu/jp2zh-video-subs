@@ -250,6 +250,8 @@ def test_target_language_switches_translator_and_restores_chinese_choice(tmp_pat
     application()
     window = MainWindow(settings=window_settings(tmp_path))
     try:
+        initial_zh_font = window.font_combo.currentFont().family()
+        initial_ja_font = window.ja_font_combo.currentFont().family()
         window.translator_combo.setCurrentIndex(window.translator_combo.findData(TranslatorPreset.SAKURA.value))
         window.batch_spin.setValue(7)
         window.wrap_spin.setValue(18)
@@ -260,8 +262,9 @@ def test_target_language_switches_translator_and_restores_chinese_choice(tmp_pat
         assert not window.translator_combo.isEnabled()
         assert window.batch_spin.value() == 10
         assert window.wrap_spin.value() == 60
-        assert window.font_combo.currentFont().family() != "Microsoft YaHei"
-        assert window.ja_font_combo.currentFont().family() == "Microsoft YaHei"
+        assert window._last_chinese_font == initial_zh_font
+        assert window._last_english_font == "Arial"
+        assert window.ja_font_combo.currentFont().family() == initial_ja_font
         assert not window.context_spin.isEnabled()
 
         window.target_language_combo.setCurrentIndex(
@@ -271,7 +274,7 @@ def test_target_language_switches_translator_and_restores_chinese_choice(tmp_pat
         assert window.translator_combo.isEnabled()
         assert window.batch_spin.value() == 7
         assert window.wrap_spin.value() == 18
-        assert window.font_combo.currentFont().family() == "Microsoft YaHei"
+        assert window.font_combo.currentFont().family() == initial_zh_font
         assert window.context_spin.isEnabled()
     finally:
         window.close()
@@ -756,3 +759,73 @@ def test_advanced_dialog_opencc_and_glossary_controls_and_persistence(tmp_path):
         assert reloaded.advanced_dialog.glossary_edit.text() == str(glossary)
     finally:
         reloaded.close()
+
+
+def test_task_report_dialog_loads_review_and_terms_reports(tmp_path):
+    import json
+
+    application()
+    review = tmp_path / "sample.zh-s.review.json"
+    terms = tmp_path / "sample.zh-s.terms.txt"
+    review.write_text(
+        json.dumps({
+            "review_count": 1,
+            "cues": [{
+                "id": "12",
+                "time": "00:01:02,000 --> 00:01:04,000",
+                "source": "ミクに会った。",
+                "output": "见到了ミク。",
+                "issues": ["kana_residue"],
+                "action": "retained_candidate",
+            }],
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    terms.write_text("Terminology review report\n[1] 契約->合同\n", encoding="utf-8")
+
+    dialog = window_module.TaskReportDialog("sample.mp4", review, terms)
+    try:
+        assert dialog.review_table.rowCount() == 1
+        assert dialog.review_table.item(0, 0).text() == "12"
+        assert dialog.review_table.item(0, 2).text() == "ミクに会った。"
+        assert dialog.review_table.item(0, 3).text() == "见到了ミク。"
+        assert "kana_residue" in dialog.review_table.item(0, 4).text()
+        assert "契約->合同" in dialog.terms_edit.toPlainText()
+        assert dialog.open_folder_button.isEnabled()
+    finally:
+        dialog.close()
+
+
+def test_pending_queue_persists_across_window_restart(tmp_path):
+    from jp2zh_gui.models import TaskStatus
+
+    application()
+    settings = window_settings(tmp_path)
+    v1 = tmp_path / "waiting.mp4"
+    v2 = tmp_path / "failed.mp4"
+    v3 = tmp_path / "done.mp4"
+    for p in (v1, v2, v3):
+        p.touch()
+
+    first = MainWindow(settings=settings)
+    try:
+        first.add_paths([v1, v2, v3])
+        first.tasks[1].status = TaskStatus.FAILED
+        first.tasks[1].error = "bad"
+        first.tasks[2].status = TaskStatus.COMPLETED
+        first._update_task_row(first.tasks[1])
+        first._update_task_row(first.tasks[2])
+        first._save_settings()
+    finally:
+        first.close()
+
+    second = MainWindow(settings=settings)
+    try:
+        assert [(t.video, t.status, t.error) for t in second.tasks] == [
+            (v1.resolve(), TaskStatus.WAITING, ""),
+            (v2.resolve(), TaskStatus.FAILED, "bad"),
+        ]
+        assert second.task_table.rowCount() == 2
+        assert second.retry_button.isEnabled()
+    finally:
+        second.close()
