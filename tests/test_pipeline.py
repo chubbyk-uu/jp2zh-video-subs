@@ -629,7 +629,7 @@ def test_translation_review_finishes_ass_keeps_intermediates_and_disables_cache(
     monkeypatch.setattr(pipeline, "build_translate_command", lambda *args: ["translate"])
     monkeypatch.setattr(pipeline, "build_bilingual_command", lambda *args: ["ass"])
     def run(command, log, *args):
-        if command == ["translate"]:
+        if command[0] == "translate":
             intermediate.write_text(SRT_TWO_CUES, encoding="utf-8")
             translation_review_path(intermediate).write_text(json.dumps({"schema": 1, "review_count": 1,
                                                                         "cues": [{"id": "1"}]}))
@@ -655,6 +655,53 @@ def test_translation_review_finishes_ass_keeps_intermediates_and_disables_cache(
     payloads = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
     assert any(p["event"] == "stage_warning" and p["review_count"] == 1 for p in payloads)
     assert not any(p["event"] == "stage_failed" for p in payloads)
+
+
+@pytest.mark.parametrize("target", ["zh-Hans", "zh-Hant"])
+def test_pipeline_associates_only_current_or_verified_resumed_terms_report(tmp_path, monkeypatch, target):
+    import argparse
+    import video_to_zh_srt as pipeline
+
+    video, audio, output = (tmp_path / name for name in ("sample.mp4", "sample.wav", "out.srt"))
+    translated = tmp_path / "sample.zh-s.srt" if target == "zh-Hant" else output
+    terms = translated.with_suffix(".terms.txt")
+    terms.write_text("Old report", encoding="utf-8")
+    (tmp_path / "sample.ja.srt").write_text(SRT_TWO_CUES, encoding="utf-8")
+    args = argparse.Namespace(resume=True, translator="galtransl", target_language=target,
+                              bilingual=False, quality_report=False, no_copy_to_video_dir=True,
+                              cleanup_policy="keep_all", no_glossary=True)
+    monkeypatch.setattr(pipeline, "build_qwen_command", lambda *_: ["asr"])
+    monkeypatch.setattr(pipeline, "asr_provenance_matches", lambda *_: True)
+    monkeypatch.setattr(pipeline, "build_translate_command", lambda *_: ["translate"])
+    calls = []
+
+    def run(command, *_):
+        if command[0] == "translate":
+            calls.append("translate")
+            translated.write_text(SRT_TWO_CUES, encoding="utf-8")
+            if not args.no_glossary:
+                report_path = Path(command[command.index("--terms-report") + 1])
+                report_path.write_text("New report", encoding="utf-8")
+        elif str(pipeline.OPENCC_SCRIPT) in command:
+            output.write_text(translated.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            pytest.fail(f"Unexpected command: {command}")
+
+    monkeypatch.setattr(pipeline, "run", run)
+    log = JobLog(tmp_path / "pipeline.log")
+    try:
+        assert pipeline.process_video_stages(args, video, output, tmp_path, audio, log) is None
+        assert terms.read_text(encoding="utf-8") == "Old report"
+        assert pipeline.process_video_stages(args, video, output, tmp_path, audio, log) is None
+        args.no_glossary = False
+        assert pipeline.process_video_stages(args, video, output, tmp_path, audio, log) == terms
+        assert terms.read_text(encoding="utf-8") == "New report"
+        assert pipeline.process_video_stages(args, video, output, tmp_path, audio, log) == terms
+        terms.write_text("Replaced report", encoding="utf-8")
+        assert pipeline.process_video_stages(args, video, output, tmp_path, audio, log) is None
+    finally:
+        log.close()
+    assert calls == ["translate", "translate"]
 
 
 def test_audio_provenance_rejects_replaced_input_or_audio(tmp_path):

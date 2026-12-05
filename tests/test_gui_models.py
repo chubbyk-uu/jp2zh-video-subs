@@ -206,7 +206,7 @@ def test_gui_config_resolves_relative_glossary_path_for_subprocess(tmp_path, mon
     assert command[command.index("--glossary") + 1] == str(glossary.resolve())
 
 
-def test_task_report_paths_resolves_explicit_and_sibling_reports(tmp_path):
+def test_task_report_paths_ignores_unassociated_terminology_report(tmp_path):
     from jp2zh_gui.models import task_report_paths
 
     srt = tmp_path / "sample.zh-s.srt"
@@ -217,7 +217,7 @@ def test_task_report_paths_resolves_explicit_and_sibling_reports(tmp_path):
     terms.write_text("Terminology review report\n", encoding="utf-8")
 
     task = GuiTask(tmp_path / "sample.mp4", outputs={"srt": srt})
-    assert task_report_paths(task) == (review, terms)
+    assert task_report_paths(task) == (review, None)
 
     explicit_terms = tmp_path / "custom.terms.txt"
     explicit_terms.write_text("Custom\n", encoding="utf-8")
@@ -225,7 +225,7 @@ def test_task_report_paths_resolves_explicit_and_sibling_reports(tmp_path):
     assert task_report_paths(task_explicit) == (review, explicit_terms)
 
 
-def test_pending_queue_serialization_skips_completed_and_missing_videos(tmp_path):
+def test_pending_queue_serialization_skips_completed_and_keeps_missing_videos(tmp_path):
     from jp2zh_gui.models import deserialize_pending_queue, serialize_pending_queue
 
     v_wait = tmp_path / "wait.mp4"
@@ -251,4 +251,6 @@ def test_pending_queue_serialization_skips_completed_and_missing_videos(tmp_path
         (v_wait.resolve(), TaskStatus.WAITING, ""),
         (v_run.resolve(), TaskStatus.WAITING, ""),
         (v_fail.resolve(), TaskStatus.FAILED, "oom"),
+        (v_gone.absolute(), TaskStatus.CANCELLED, ""),
     ]
+    assert not restored[-1].source_available

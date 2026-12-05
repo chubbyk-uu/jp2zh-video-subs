@@ -377,6 +377,7 @@ def translation_provenance_matches(
     stored = read_json_object(path)
     if stored is None:
         return False
+    stored.pop("terms_report", None)
     try:
         return stored == translation_provenance(args, ja_srt, output_srt)
     except OSError:
@@ -390,11 +391,12 @@ def write_translation_provenance(
     output_srt: Path | None = None,
     *,
     glossary_identity: dict[str, object] | None = None,
+    terms_report: Path | None = None,
 ) -> None:
-    atomic_write_json(
-        path,
-        translation_provenance(args, ja_srt, output_srt, glossary_identity=glossary_identity),
-    )
+    payload = translation_provenance(args, ja_srt, output_srt, glossary_identity=glossary_identity)
+    if terms_report is not None:
+        payload["terms_report"] = hashed_output_identity(terms_report)
+    atomic_write_json(path, payload)
 
 
 def audio_manifest_path(audio: Path) -> Path:
@@ -1234,14 +1236,14 @@ def process_video(
     cancel_token: CancellationToken | None = None,
     job_index: int = 1,
     job_total: int = 1,
-) -> None:
+) -> Path | None:
     events = events or EventWriter()
     cancel_token = cancel_token or CancellationToken()
     job_dir.mkdir(parents=True, exist_ok=True)
     log = JobLog(job_dir / "pipeline.log")
     try:
         log.print(f"=== {datetime.now():%Y-%m-%d %H:%M:%S} start {video.name} ===")
-        process_video_stages(
+        terms_report = process_video_stages(
             args,
             video,
             output,
@@ -1254,6 +1256,7 @@ def process_video(
             job_total=job_total,
         )
         log.print(f"=== {datetime.now():%Y-%m-%d %H:%M:%S} done {video.name} ===")
+        return terms_report
     except PipelineCancelled:
         log.print(f"=== {datetime.now():%Y-%m-%d %H:%M:%S} CANCELLED {video.name} ===")
         raise
@@ -1276,7 +1279,7 @@ def process_video_stages(
     cancel_token: CancellationToken | None = None,
     job_index: int = 1,
     job_total: int = 1,
-) -> None:
+) -> Path | None:
     events = events or EventWriter()
     cancel_token = cancel_token or CancellationToken()
     cancel_token.raise_if_cancelled()
@@ -1328,6 +1331,9 @@ def process_video_stages(
             opencc_config,
         ])
     glossary_identity: dict[str, object] | None = None
+    translator = getattr(args, "translator", "galtransl")
+    terms_path = translated_output.with_suffix(".terms.txt") if translator in ("galtransl", "sakura") else None
+    terms_report = None
     if (
         args.resume
         and translation_is_complete(output, translate_input_srt)
@@ -1339,6 +1345,13 @@ def process_video_stages(
         log.print(f"Resume: skipping translation, reusing {output}")
         events.emit("stage_skipped", reason="resume", **_stage_fields(video, job_index, job_total, "translate"))
         translation_ran = False
+        if terms_path is not None:
+            saved_report = (read_json_object(translation_manifest) or {}).get("terms_report")
+            try:
+                if saved_report and saved_report == hashed_output_identity(terms_path):
+                    terms_report = terms_path
+            except OSError:
+                pass
     else:
         translation_manifest.unlink(missing_ok=True)
         with ExitStack() as stack:
@@ -1350,11 +1363,20 @@ def process_video_stages(
                 translate_args = argparse.Namespace(**vars(args))
                 translate_args.glossary = snapshot
             translate_command = build_translate_command(translate_args, translate_input_srt, translated_output)
+            staged_report = None
+            if terms_path is not None:
+                report_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix=".terms-", dir=job_dir))
+                staged_report = Path(report_dir) / "report.txt"
+                translate_command.extend(("--terms-report", str(staged_report)))
             run_stage_command(
                 "translate", translate_command, log, events, cancel_token, video, job_index, job_total,
                 post_commands=translate_post_commands,
                 progress_total=srt_cue_count(translate_input_srt),
             )
+            if terms_path is not None and staged_report is not None and staged_report.is_file():
+                atomic_copy_file(staged_report, terms_path)
+                terms_report = terms_path
+                log.print(f"Terminology report: {terms_report}")
         translation_ran = True
 
     wrap_max_chars = resolve_translation_settings(
@@ -1404,6 +1426,7 @@ def process_video_stages(
             translate_input_srt,
             output,
             glossary_identity=glossary_identity,
+            terms_report=terms_report,
         )
 
     bilingual_output: Path | None = None
@@ -1473,6 +1496,7 @@ def process_video_stages(
         log.print(f"Intermediate Japanese SRT: {ja_srt}")
     else:
         log.print(f"Cleaned intermediate Japanese SRT: {ja_srt}")
+    return terms_report
 
 
 def _early_config_path(argv: list[str]) -> Path | None:
@@ -1915,7 +1939,7 @@ def main() -> None:
             job_fields = {"video": job.video, "job_index": job.index, "job_total": total}
             print(f"\n[{job.index}/{total}]", flush=True)
             try:
-                process_video(
+                terms_report = process_video(
                     args,
                     job.video,
                     job.output,
@@ -1940,15 +1964,8 @@ def main() -> None:
                 review_count = int(review.get("review_count", 0))
                 if review_count:
                     outputs["review"] = translation_review_path(job.output)
-                target_lang = getattr(args, "target_language", TargetLanguage.SIMPLIFIED_CHINESE.value)
-                terms_base = (
-                    job.job_dir / f"{job.video.stem}.zh-s.srt"
-                    if target_lang == TargetLanguage.TRADITIONAL_CHINESE.value
-                    else job.output
-                )
-                terms_path = terms_base.with_suffix(".terms.txt")
-                if terms_path.is_file():
-                    outputs["terms"] = terms_path
+                if terms_report is not None:
+                    outputs["terms"] = terms_report
                 events.emit("job_completed", outputs=outputs, review_count=review_count, **job_fields)
 
         try:

@@ -17,6 +17,11 @@ def application():
     return QApplication.instance() or QApplication([])
 
 
+def video_task(path: Path) -> GuiTask:
+    path.touch()
+    return GuiTask(path)
+
+
 def wait_for_queue(controller: PipelineController, timeout_ms: int = 5000) -> bool:
     loop = QEventLoop()
     completed = {"value": False}
@@ -122,7 +127,7 @@ def test_controller_runs_queue_and_applies_jsonl_events(tmp_path):
     application()
     fake_pipeline = tmp_path / "fake_pipeline.py"
     write_success_pipeline(fake_pipeline)
-    tasks = [GuiTask(tmp_path / "one.mp4"), GuiTask(tmp_path / "two.mp4")]
+    tasks = [video_task(tmp_path / "one.mp4"), GuiTask(tmp_path / "two.mp4")]
     config = GuiConfig(output_dir=tmp_path / "out", work_dir=tmp_path / "work")
     controller = PipelineController(pipeline_script=fake_pipeline)
     logs = []
@@ -130,6 +135,10 @@ def test_controller_runs_queue_and_applies_jsonl_events(tmp_path):
 
     controller.start(tasks, config)
 
+    assert wait_for_queue(controller)
+    assert [task.status for task in tasks] == [TaskStatus.COMPLETED, TaskStatus.WAITING]
+    tasks[1].video.touch()
+    controller.start(tasks, config)
     assert wait_for_queue(controller)
     assert [task.status for task in tasks] == [TaskStatus.COMPLETED, TaskStatus.COMPLETED]
     assert all(task.progress_percent == 100 for task in tasks)
@@ -169,7 +178,7 @@ def test_controller_applies_detailed_status_and_monotonic_stage_progress(tmp_pat
     application()
     fake_pipeline = tmp_path / "fake_pipeline.py"
     write_progress_pipeline(fake_pipeline)
-    task = GuiTask(tmp_path / "one.mp4")
+    task = video_task(tmp_path / "one.mp4")
     controller = PipelineController(pipeline_script=fake_pipeline)
     seen = []
     controller.task_updated.connect(
@@ -190,7 +199,7 @@ def test_controller_cancel_stops_after_current_and_leaves_rest_waiting(tmp_path)
     application()
     fake_pipeline = tmp_path / "fake_pipeline.py"
     write_cancellable_pipeline(fake_pipeline)
-    tasks = [GuiTask(tmp_path / "one.mp4"), GuiTask(tmp_path / "two.mp4")]
+    tasks = [video_task(tmp_path / name) for name in ("one.mp4", "two.mp4")]
     config = GuiConfig(output_dir=tmp_path / "out", work_dir=tmp_path / "work")
     controller = PipelineController(pipeline_script=fake_pipeline)
 
@@ -225,7 +234,7 @@ def test_controller_removes_its_runtime_directory_after_queue(tmp_path):
     controller = PipelineController(pipeline_script=fake_pipeline)
 
     controller.start(
-        [GuiTask(tmp_path / "one.mp4")],
+        [video_task(tmp_path / "one.mp4")],
         GuiConfig(output_dir=tmp_path / "out", work_dir=tmp_path / "work"),
     )
     runtime_dir = controller._runtime_dir
@@ -245,7 +254,7 @@ def test_relative_gui_paths_work_from_a_different_launch_directory(tmp_path, mon
     fake_pipeline = tmp_path / "fake.py"
     (write_cancellable_pipeline if cancel else write_success_pipeline)(fake_pipeline)
     controller = PipelineController(pipeline_script=fake_pipeline)
-    task = GuiTask(Path("one.mp4"))
+    task = video_task(Path("one.mp4"))
     config = GuiConfig(output_dir=Path("out"), work_dir=Path("work"))
     controller.start([task], config)
     runtime_dir = controller._runtime_dir
@@ -267,7 +276,7 @@ def test_cancel_during_queue_transition_stops_the_next_task(tmp_path):
     application()
     controller = PipelineController()
     controller._runtime_dir = tmp_path / "queue"
-    task = GuiTask(tmp_path / "waiting.mp4")
+    task = video_task(tmp_path / "waiting.mp4")
     controller.tasks = [task]
     assert controller.is_running
     controller.cancel()

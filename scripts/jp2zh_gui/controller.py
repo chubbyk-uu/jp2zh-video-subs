@@ -86,7 +86,7 @@ class PipelineController(QObject):
         if self._stop_after_current:
             self._finish_queue()
             return
-        task = next((item for item in self.tasks if item.status == TaskStatus.WAITING), None)
+        task = next((item for item in self.tasks if item.status == TaskStatus.WAITING and item.source_available), None)
         if task is None:
             self._finish_queue()
             return

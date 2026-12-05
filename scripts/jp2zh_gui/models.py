@@ -282,6 +282,13 @@ class GuiTask:
     review_count: int = 0
 
     @property
+    def source_available(self) -> bool:
+        try:
+            return self.video.is_file()
+        except OSError:
+            return False
+
+    @property
     def progress_percent(self) -> int:
         if self.status == TaskStatus.COMPLETED:
             return 100
@@ -371,8 +378,6 @@ def task_report_paths(task: GuiTask) -> tuple[Path | None, Path | None]:
     if review is None and srt is not None:
         review = srt.with_suffix(".review.json")
     terms = task.outputs.get("terms")
-    if terms is None and srt is not None:
-        terms = srt.with_suffix(".terms.txt")
     return (
         review if review is not None and review.is_file() else None,
         terms if terms is not None and terms.is_file() else None,
@@ -400,7 +405,7 @@ def deserialize_pending_queue(
     rebase_from: Path | str | None = None,
     rebase_to: Path | str | None = None,
 ) -> list[GuiTask]:
-    """Restore persisted unfinished tasks whose source video files still exist."""
+    """Restore unfinished tasks, including sources that are temporarily unavailable."""
     if not isinstance(raw, list):
         return []
     from portable_runtime import rebase_portable_path
@@ -423,10 +428,7 @@ def deserialize_pending_queue(
             if rebase_from and rebase_to
             else Path(raw_video)
         )
-        video = video.expanduser()
-        if not video.is_file():
-            continue
-        video = video.resolve()
+        video = Path(os.path.abspath(video.expanduser()))
         key = os.path.normcase(str(video))
         if key in seen:
             continue

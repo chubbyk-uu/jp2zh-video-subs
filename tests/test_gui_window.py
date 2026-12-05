@@ -52,7 +52,11 @@ def test_start_shows_queue_collision_without_starting_process(tmp_path, monkeypa
     warnings = []
     monkeypatch.setattr(window_module, "missing_model_files", lambda config: [])
     monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, message: warnings.append(message))
-    window.tasks = [GuiTask(tmp_path / "A/episode.mp4"), GuiTask(tmp_path / "B/episode.mkv")]
+    paths = [tmp_path / "A/episode.mp4", tmp_path / "B/episode.mkv"]
+    for path in paths:
+        path.parent.mkdir()
+        path.touch()
+    window.tasks = [GuiTask(path) for path in paths]
     window.output_edit.setText(str(tmp_path / "out"))
     window.work_edit.setText(str(tmp_path / "work"))
     try:
@@ -804,6 +808,22 @@ def test_task_report_dialog_loads_review_and_terms_reports(tmp_path):
         dialog.close()
 
 
+@pytest.mark.parametrize("review_contents", [b'{"review_count":null,"cues":[]}', b"\xff\xfe"])
+def test_report_dialog_displays_errors_for_malformed_reports(tmp_path, review_contents):
+    application()
+    review = tmp_path / "test.review.json"
+    terms = tmp_path / "test.terms.txt"
+    review.write_bytes(review_contents)
+    terms.write_bytes(b"\xff\xfe")
+    dialog = window_module.TaskReportDialog("test.mp4", review, terms)
+    try:
+        assert dialog.review_summary.text().startswith(dialog.tr("Could not read review report: {error}").split("{error}")[0])
+        assert dialog.terms_edit.toPlainText().startswith(dialog.tr("Could not read terminology report: {error}").split("{error}")[0])
+        assert dialog.review_table.rowCount() == 0
+    finally:
+        dialog.close()
+
+
 def test_pending_queue_persists_across_window_restart(tmp_path):
     from jp2zh_gui.models import TaskStatus
 
@@ -837,3 +857,30 @@ def test_pending_queue_persists_across_window_restart(tmp_path):
         assert second.retry_button.isEnabled()
     finally:
         second.close()
+
+
+def test_pending_queue_survives_temporary_source_unavailability(tmp_path):
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    video = tmp_path / "waiting.mp4"
+    video.touch()
+    first = MainWindow(settings=settings)
+    assert first.add_paths([video]) == 1
+    first.close()
+    video.unlink()
+
+    second = MainWindow(settings=settings)
+    try:
+        assert len(second.tasks) == 1
+        assert second.task_table.item(0, 1).text() == second.tr("Source video unavailable")
+    finally:
+        second.close()
+
+    video.touch()
+    third = MainWindow(settings=settings)
+    try:
+        assert [task.video for task in third.tasks] == [video.resolve()]
+        assert third.task_table.item(0, 1).text() == third.tr("Waiting")
+    finally:
+        third.close()

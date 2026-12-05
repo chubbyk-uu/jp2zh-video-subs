@@ -729,6 +729,10 @@ Do not reuse completed stages after changing models or key settings</source>
         <translation>等待中</translation>
     </message>
     <message>
+        <source>Source video unavailable</source>
+        <translation>源视频暂不可用</translation>
+    </message>
+    <message>
         <location filename="../window.py" line="1302"/>
         <source>Processing</source>
         <translation>处理中</translation>
@@ -1626,6 +1630,10 @@ Installed models will remain. Future downloads may need to retrieve the same chu
         <location filename="../window.py" line="554"/>
         <source>Could not read review report: {error}</source>
         <translation>无法读取复核报告：{error}</translation>
+    </message>
+    <message>
+        <source>Invalid review report format.</source>
+        <translation>复核报告格式无效。</translation>
     </message>
     <message>
         <location filename="../window.py" line="562"/>

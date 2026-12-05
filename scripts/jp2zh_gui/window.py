@@ -503,6 +503,7 @@ class TaskReportDialog(QDialog):
         review_page = QWidget(self)
         review_layout = QVBoxLayout(review_page)
         self.review_summary = QLabel(review_page)
+        self.review_summary.setTextFormat(Qt.TextFormat.PlainText)
         self.review_summary.setWordWrap(True)
         review_layout.addWidget(self.review_summary)
         self.review_table = QTableWidget(0, 5, review_page)
@@ -523,6 +524,7 @@ class TaskReportDialog(QDialog):
         terms_page = QWidget(self)
         terms_layout = QVBoxLayout(terms_page)
         self.terms_path_label = QLabel(terms_page)
+        self.terms_path_label.setTextFormat(Qt.TextFormat.PlainText)
         self.terms_path_label.setWordWrap(True)
         terms_layout.addWidget(self.terms_path_label)
         self.terms_edit = QPlainTextEdit(terms_page)
@@ -548,15 +550,18 @@ class TaskReportDialog(QDialog):
     def _load_reports(self) -> None:
         if self.review_path is not None and self.review_path.is_file():
             try:
-                data = json.loads(self.review_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+                data = json.loads(self.review_path.read_text(encoding="utf-8-sig"))
+                cues = data.get("cues", []) if isinstance(data, dict) else None
+                if not isinstance(cues, list) or any(not isinstance(cue, dict) for cue in cues):
+                    raise ValueError(self.tr("Invalid review report format."))
+                count = data.get("review_count", len(cues))
+                if type(count) is not int or count < 0:
+                    raise ValueError(self.tr("Invalid review report format."))
+            except (OSError, ValueError) as exc:
                 self.review_summary.setText(
                     self.tr("Could not read review report: {error}").format(error=exc)
                 )
             else:
-                cues = data.get("cues") if isinstance(data, dict) else []
-                cues = cues if isinstance(cues, list) else []
-                count = int(data.get("review_count", len(cues))) if isinstance(data, dict) else len(cues)
                 if count:
                     self.review_summary.setText(
                         self.tr("{count} cues flagged for review — {path}").format(
@@ -569,8 +574,6 @@ class TaskReportDialog(QDialog):
                     )
                 self.review_table.setRowCount(len(cues))
                 for row, cue in enumerate(cues):
-                    if not isinstance(cue, dict):
-                        continue
                     issues = cue.get("issues") or []
                     issue_text = ", ".join(str(x) for x in issues) if isinstance(issues, list) else str(issues)
                     action = str(cue.get("action") or "")
@@ -593,8 +596,8 @@ class TaskReportDialog(QDialog):
         if self.terms_path is not None and self.terms_path.is_file():
             self.terms_path_label.setText(str(self.terms_path))
             try:
-                self.terms_edit.setPlainText(self.terms_path.read_text(encoding="utf-8"))
-            except OSError as exc:
+                self.terms_edit.setPlainText(self.terms_path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError) as exc:
                 self.terms_edit.setPlainText(
                     self.tr("Could not read terminology report: {error}").format(error=exc)
                 )
@@ -1268,6 +1271,8 @@ class MainWindow(QMainWindow):
     def _task_status_text(self, task: GuiTask) -> str:
         if task.status == TaskStatus.COMPLETED and task.review_count:
             return self.tr("Completed ({count} cues need review)").format(count=task.review_count)
+        if task.status in (TaskStatus.WAITING, TaskStatus.FAILED, TaskStatus.CANCELLED) and not task.source_available:
+            return self.tr("Source video unavailable")
         if task.status == TaskStatus.RUNNING and task.stage:
             details = {
                 "prepare_asr": self.tr("Preparing Japanese ASR"),
@@ -1612,8 +1617,14 @@ class MainWindow(QMainWindow):
         )
 
     def _start(self) -> None:
-        if not any(task.status == TaskStatus.WAITING for task in self.tasks):
+        waiting = [task for task in self.tasks if task.status == TaskStatus.WAITING]
+        if not waiting:
             QMessageBox.information(self, self.tr("No tasks"), self.tr("Add a video task first."))
+            return
+        for task in waiting:
+            self._update_task_row(task)
+        if not any(task.source_available for task in waiting):
+            QMessageBox.information(self, self.tr("No tasks"), self.tr("Source video unavailable"))
             return
         if not self.output_edit.text().strip() or not self.work_edit.text().strip():
             QMessageBox.warning(self, self.tr("Invalid settings"),
@@ -1933,8 +1944,8 @@ class MainWindow(QMainWindow):
                 rebase_from = previous_root
                 rebase_to = defaults.output_dir.parent
         restored = deserialize_pending_queue(parsed, rebase_from=rebase_from, rebase_to=rebase_to)
+        self.tasks.extend(restored)
         for task in restored:
-            self.tasks.append(task)
             self._append_task_row(task)
             if task.status != TaskStatus.WAITING:
                 self._update_task_row(task)
