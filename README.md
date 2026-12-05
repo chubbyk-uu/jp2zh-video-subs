@@ -26,8 +26,7 @@ Windows 主界面：拖入视频或文件夹，选择字幕语言与模型，即
 - **`sakura`**——`Sakura-14B-Qwen2.5-v1.0`，更大的轻小说/galgame 模型，更重，但在长难句上可作第二意见。
 - **`sugoi`（实验性）**——`Sugoi-14B-Ultra`，日译英后端。默认按带编号的 10 条批量翻译，严格校验编号，并带拆分重试和逐条兜底。英文输出仍需人工复核，尤其是人名、说话方向和 ASR 已经听错的台词。
 
-`galtransl`/`sakura` 先生成简体中文；繁体中文随后使用包内 OpenCC 的通用 `s2t`
-转换。实验性英文只使用 `sugoi`。GUI 会自动限制为兼容组合。
+`galtransl`/`sakura` 先生成简体中文，支持内置术语表及外部术语表（`--glossary` / `--no-glossary`）；繁体中文随后使用包内 OpenCC 转换（默认通用 `s2t`，可选 `s2tw` / `s2twp` / `s2hk`）。实验性英文只使用 `sugoi`。GUI 会自动限制为兼容组合。
 
 逐项对比与选型建议见 [docs/BACKENDS.md](docs/BACKENDS.md)。
 
@@ -39,7 +38,7 @@ Windows 主界面：拖入视频或文件夹，选择字幕语言与模型，即
 
 1. 用 `ffmpeg` 从视频抽取 16 kHz 单声道 WAV 音频。
 2. 用所选识别后端（默认 `anime`）识别日语并生成日语 SRT。
-3. 翻译为所选目标语言（默认 `zh-Hans`）；`zh-Hant` 会追加 OpenCC `s2t` 转换。
+3. 翻译为所选目标语言（默认 `zh-Hans`）；`zh-Hant` 会追加 OpenCC 转换（默认 `s2t`，可通过 `--opencc-config` 选择 `s2tw` / `s2twp` / `s2hk`）。
 4. 默认生成双语 ASS（译文在上、日文在下），并复制到输入视频同目录。
 5. 调参/测试时可加 `--quality-report` 输出按目标语言检查的质量报告。
 
@@ -285,8 +284,12 @@ python scripts/video_to_zh_srt.py path/to/input.mp4 --asr qwen
 # 保持默认 anime 识别，只切换翻译模型
 python scripts/video_to_zh_srt.py path/to/input.mp4 --translator sakura
 
-# 繁体中文（中文模型输出后使用通用 OpenCC s2t）
+# 繁体中文（默认通用 OpenCC s2t；可用 --opencc-config 指定 s2tw / s2twp / s2hk）
 python scripts/video_to_zh_srt.py path/to/input.mp4 --target-language zh-Hant
+python scripts/video_to_zh_srt.py path/to/input.mp4 --target-language zh-Hant --opencc-config s2twp
+
+# 外部术语表（支持 src->dst #备注、TSV 或 JSON；默认叠加覆盖内置术语，加 --no-glossary 则仅用外部表）
+python scripts/video_to_zh_srt.py path/to/input.mp4 --glossary path/to/terms.txt
 
 # 实验性英文（兼容后端为 Sugoi，建议人工复核）
 python scripts/video_to_zh_srt.py path/to/input.mp4 --target-language en --translator sugoi
@@ -334,8 +337,8 @@ Release 不包含模型权重、用户或示例视频、字幕等内容。第一
 `models\whisperseg\model.onnx` 缺失时，设备栏会显示“语音切分 未检测（缺少模型）”，不再猜测为
 CPU。模型存在时才通过真实 ONNX Runtime 会话显示 CUDA、CPU 或检测失败；更改模型文件后点击“刷新”重新检测。
 
-GUI 支持拖入视频或文件夹、可见任务队列、Anime/Qwen 识别、独立的简体中文/繁体中文/实验性英文字幕目标、兼容的 GalTransl/Sakura/Sugoi 模型选择、
-常用字幕参数、总体进度与详细阶段状态、可折叠日志、取消、设置记忆、模型文件检查，
+GUI 支持拖入视频或文件夹、可见任务队列、失败/取消任务一键重试、Anime/Qwen 识别、独立的简体中文/繁体中文/实验性英文字幕目标、兼容的 GalTransl/Sakura/Sugoi 模型选择、
+常用字幕参数、高级设置（含繁体 OpenCC 方案与外部术语表）、总体进度与详细阶段状态、可折叠日志、取消、设置记忆、模型文件检查，
 以及成功后的中间产物清理。文件夹会展开为视频列表并逐个处理，避免多个模型实例叠加显存。
 
 本版已包含上文[下载模型](#下载模型)介绍的“管理模型…”功能；`hf.cmd` 仍可作为手动

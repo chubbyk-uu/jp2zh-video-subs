@@ -30,8 +30,8 @@ It ships two transcription backends, selectable with `--asr`:
 - **`sakura`** — `Sakura-14B-Qwen2.5-v1.0`, a larger light-novel/galgame model. Heavier but a useful second opinion on long, complex lines.
 - **`sugoi` (experimental)** — `Sugoi-14B-Ultra`, the Japanese→English backend. It translates numbered batches of ten with strict identifier validation, split/retry, and per-line fallback. English output still needs manual review, especially for names, speaker direction, and ASR-corrupted dialogue.
 
-`galtransl` and `sakura` produce Simplified Chinese; Traditional Chinese applies bundled
-OpenCC `s2t` conversion afterward. Experimental English requires `sugoi`. The GUI enforces these compatible
+`galtransl` and `sakura` produce Simplified Chinese and support built-in plus external glossaries (`--glossary` / `--no-glossary`); Traditional Chinese applies bundled
+OpenCC conversion afterward (generic `s2t` by default, or `s2tw` / `s2twp` / `s2hk` via `--opencc-config`). Experimental English requires `sugoi`. The GUI enforces these compatible
 combinations automatically.
 
 See [docs/BACKENDS.md](docs/BACKENDS.md) (Chinese) for feature-by-feature backend comparisons.
@@ -45,7 +45,7 @@ The one-command pipeline performs these steps:
 
 1. Extract a 16 kHz mono WAV file from the input video with `ffmpeg`.
 2. Transcribe Japanese audio into a Japanese SRT with the selected ASR backend (`anime` by default).
-3. Translate the Japanese SRT into the selected target language (`zh-Hans` by default); `zh-Hant` adds OpenCC `s2t` conversion.
+3. Translate the Japanese SRT into the selected target language (`zh-Hans` by default); `zh-Hant` adds OpenCC conversion (`s2t` by default, or `s2tw` / `s2twp` / `s2hk` via `--opencc-config`).
 4. Generate a bilingual ASS by default (translated text on top, Japanese below) and copy it next to the input video.
 5. Optionally write a target-aware quality report for coverage, possible missed speech, duplicate-looking lines, and source-script residue when `--quality-report` is set.
 
@@ -311,8 +311,12 @@ python scripts/video_to_zh_srt.py path/to/input.mp4 --asr qwen
 # Keep default anime ASR, but switch the translator
 python scripts/video_to_zh_srt.py path/to/input.mp4 --translator sakura
 
-# Traditional Chinese (GalTransl/Sakura output followed by generic OpenCC s2t)
+# Traditional Chinese (generic OpenCC s2t by default; choose s2tw / s2twp / s2hk via --opencc-config)
 python scripts/video_to_zh_srt.py path/to/input.mp4 --target-language zh-Hant
+python scripts/video_to_zh_srt.py path/to/input.mp4 --target-language zh-Hant --opencc-config s2twp
+
+# External glossary (src->dst #note, TSV, or JSON; merges over built-in terms by default, add --no-glossary to replace them)
+python scripts/video_to_zh_srt.py path/to/input.mp4 --glossary path/to/terms.txt
 
 # Experimental English (Sugoi is the compatible backend; manual review recommended)
 python scripts/video_to_zh_srt.py path/to/input.mp4 --target-language en --translator sugoi
@@ -367,8 +371,8 @@ On first launch, missing-model checks list the files that must be downloaded. Un
 CUDA, CPU, or a probe failure from a real ONNX Runtime session; use **Refresh** after changing
 model files.
 
-The GUI supports video/folder drag-and-drop, a visible task queue, Anime/Qwen ASR, independent
-Simplified Chinese/Traditional Chinese/experimental English subtitle targets, compatible GalTransl/Sakura/Sugoi selection, common subtitle settings, live overall progress with detailed stage
+The GUI supports video/folder drag-and-drop, a visible task queue with one-click retry for failed/cancelled tasks, Anime/Qwen ASR, independent
+Simplified Chinese/Traditional Chinese/experimental English subtitle targets, compatible GalTransl/Sakura/Sugoi selection, common subtitle settings, advanced settings (including Traditional Chinese OpenCC profiles and external glossary files), live overall progress with detailed stage
 status, collapsible logs, cancellation, remembered settings, model-file checks, and
 successful-job cleanup policies. Expanded videos run sequentially so multiple model instances
 do not stack their VRAM usage.
