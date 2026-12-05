@@ -10,10 +10,9 @@ Windows 用户建议直接使用
 `INSTALL-CN.txt` 操作，可直接在 GUI 中安装模型，也可使用程序根目录下可迁移的
 `hf.cmd` 手动下载。CLI 仍是完整支持的源码安装与高级用法入口。
 
-![Windows GUI 简体中文主界面：任务队列、模型与字幕语言选择、运行设备和常用设置](docs/images/gui-zh-cn.png)
+![Windows v0.1.3 简体中文界面，展示示例任务的复核提示、等待和源视频暂不可用状态](docs/images/gui-zh-cn.png)
 
-Windows 主界面：拖入视频或文件夹，选择字幕语言与模型，即可开始处理。截图使用空任务列表及
-`outputs` / `work` 示例相对路径，不含个人文件或历史日志。操作步骤见[桌面 GUI](#桌面-gui)。
+截图来自 v0.1.3 的 Windows 主界面，使用演示任务和 `outputs`、`work` 示例目录。操作步骤见[桌面 GUI](#桌面-gui)。
 
 项目提供两套识别后端，用 `--asr` 选择：
 
@@ -323,32 +322,22 @@ python scripts/video_to_zh_srt.py "/mnt/<drive>/<path-to-videos>"
 
 ### Windows 绿色版
 
-Windows 上最直接的入口是
-[最新绿色版](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest)：
-
-1. 下载全部 `jp2zh-video-subs-windows-x64-cuda-program.7z.*` 分卷。
+1. 从[最新绿色版](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest)下载全部 `jp2zh-video-subs-windows-x64-cuda-program.7z.*` 分卷。
 2. 把所有分卷放在同一目录，用 7-Zip 或 NanaZip 从 `.7z.001` 开始解压。
-3. 在解压后的 `jp2zh-video-subs` 目录打开命令提示符，按 Release 中的
-   `INSTALL-CN.txt` 使用程序根目录下可迁移的 `hf.cmd` 下载必需模型。
-4. 双击 `jp2zh-subtitle-tool.exe`。
+3. 双击解压目录里的 `jp2zh-subtitle-tool.exe`。
+4. 在“管理模型…”中点击“选择当前配置所需模型”，选好下载来源，再点“下载所选”。用 `hf.cmd` 手动安装的步骤见 Release 附带的 `INSTALL-CN.txt`。
 
-不需要安装系统 Python、FFmpeg 或 CUDA Toolkit，但必须有正常的 NVIDIA 显卡驱动。
-Release 不包含模型权重、用户或示例视频、字幕等内容。第一次启动时，模型完整性提示会列出尚未下载的文件。
-`models\whisperseg\model.onnx` 缺失时，设备栏会显示“语音切分 未检测（缺少模型）”，不再猜测为
-CPU。模型存在时才通过真实 ONNX Runtime 会话显示 CUDA、CPU 或检测失败；更改模型文件后点击“刷新”重新检测。
+升级时，把程序解压到新目录，再将旧版的 `models` 目录复制过去。旧目录里需要保留的输出和工作文件可单独备份。
+程序包内置 Python、FFmpeg 和 CUDA 运行库，需要可用的 NVIDIA 驱动。首次启动会列出缺少的模型。手动更改模型文件后，可点击“刷新”重新检测设备。
 
-GUI 支持拖入视频或文件夹、可见任务队列、失败/取消任务一键重试、Anime/Qwen 识别、独立的简体中文/繁体中文/实验性英文字幕目标、兼容的 GalTransl/Sakura/Sugoi 模型选择、
-常用字幕参数、高级设置（含繁体 OpenCC 方案与外部术语表）、总体进度与详细阶段状态、可折叠日志、取消、设置记忆、模型文件检查，
-以及成功后的中间产物清理。文件夹会展开为视频列表并逐个处理，避免多个模型实例叠加显存。
+### 任务队列与报告
 
-本版已包含上文[下载模型](#下载模型)介绍的“管理模型…”功能；`hf.cmd` 仍可作为手动
-安装模型的备用方式。
+- 拖入视频或文件夹，选择识别模型、字幕语言和翻译模型，再点击“开始处理”。任务逐个运行，可在界面查看进度和日志。
+- 重启后会恢复未完成的任务。源视频所在的磁盘暂时离线时，任务仍留在列表中，其余可用任务可以继续。恢复磁盘连接后再次点击“开始处理”。失败或取消的任务可先点“重试失败项”。
+- 完成任务后，双击任务行，或右键选择“查看复核 / 术语报告…”，即可打开可用报告。带复核提示的任务会显示需要检查的字幕条数。
+- 可在“高级字幕与翻译设置…”中选择繁体 OpenCC 方案或加载外部术语表。
 
-Windows 包内置 Python 3.12、FFmpeg、PyTorch CUDA、ONNX Runtime CUDA 和启用 CUDA 的
-llama.cpp。已通过含中文/空格路径重定位、不依赖 WSL 的原生 EXE 启动、安装模型后的三项 CUDA 探测，
-以及 Anime + GalTransl 完整流程。发布前还验证了 Qwen + GalTransl、Anime + Sakura 14B 和说话人性别着色。
-Windows 原生 CUDA 人工运行已覆盖 RTX 5080 与 12 GB RTX 4080 Laptop；实际速度和显存
-占用仍会随 CPU、GPU、驱动、模型和批大小变化。
+v0.1.3 通过了 Windows 原生启动检查，并在 RTX 5080 上跑通 Anime + GalTransl 和 Qwen + GalTransl 两条流程。更早的验收记录见 [GUI 测试计划](docs/GUI_TEST_PLAN.md)。
 
 ### 从源码启动 GUI
 
@@ -371,6 +360,7 @@ GUI 复用现有 CLI 流水线，不维护另一套推理逻辑。`packaging/win
 - `work/input/input.quality.txt`：质量报告，仅在加 `--quality-report` 时生成。
 - `work/metrics.jsonl`：仅在加 `--quality-report` 时，每处理一个视频追加一行 JSON 关键质量指标（条数、VAD 覆盖率、假名残留、相邻重复）。跨视频跨运行共用一个文件，方便对比调参前后的变化。
 - `outputs/input.zh-s.srt`：最终简体中文字幕；繁体和英文分别使用 `.zh-t.srt`、`.en.srt`。
+- `.review.json` 记录需要人工检查的字幕和对应原文。GalTransl 或 Sakura 启用术语表时，还会生成 `.terms.txt` 术语报告。
 - `path/to/input.zh-s.ass`：拷贝到输入视频同目录的双语 ASS；另外两种目标使用对应的 `.zh-t.ass`、`.en.ass`。双语输出默认开启，所以放到视频同目录的是 ASS 而**不是** SRT。加 `--no-bilingual` 时改为复制译文 SRT。
 
 日语 SRT 保持识别到的真实语音时间，用于 VAD 覆盖率和质量报告。
@@ -378,7 +368,7 @@ GUI 复用现有 CLI 流水线，不维护另一套推理逻辑。`packaging/win
 避免短句在语音结束瞬间立刻消失。双语 ASS 的时间轴来自译文 SRT；
 ASS 里的日文只按字幕序号对齐贡献文本。
 默认当一条中文字幕超过 20 个可见字符（标点也计数）时，会在最接近中点的
-`。？！.!?` 后分为两行显示，但仍是一条 SRT/ASS cue、时间轴不变；没有可用标点时不硬拆。
+`。？！.!?，、,` 后分为两行显示，紧跟的闭引号留在上行。两行仍是一条 SRT/ASS cue，时间轴不变。没有可用标点时保持原行。
 用 `--display-wrap-max-chars 0` 可关闭，或传入其他阈值调整。
 英文默认以 60 个字符作为单行换行触发值，只在单词边界换行，并保持最多两行。此前基于两份、
 合计 200 条英文评测字幕，较保守的 42 档已确认处于 1280×720 ASS 安全宽度内；60 的新默认值
@@ -407,8 +397,8 @@ ruff check scripts tests
 
 pytest 与 Ruff 的公共配置位于 `pyproject.toml`，`.editorconfig` 统一 UTF-8、LF
 行尾、缩进和文件末尾换行。开始测试前先安装 `requirements.txt`；修改桌面 GUI
-时改为安装 `requirements-gui.txt`。CI 目前按决定暂缓，CUDA 推理和 Windows
-绿色包验收仍在发布前由本机执行。
+时改为安装 `requirements-gui.txt`。GitHub Actions 在推送到 `main` 或向 `main` 提交 PR 时运行
+CPU 测试、Ruff、Shell 语法检查和 Qt 翻译目录校验。CUDA 推理和 Windows 绿色包在发布前单独验收。详见 [CI 工作流](.github/workflows/ci.yml)。
 
 ## Git 提交建议
 

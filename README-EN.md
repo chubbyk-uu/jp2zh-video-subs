@@ -13,11 +13,10 @@ It bundles the application runtime and FFmpeg, but not third-party model weights
 or manually with the relocatable root-level `hf.cmd`. The command-line workflow remains fully
 supported for source installations and advanced use.
 
-![Windows GUI in English: task queue, model and subtitle-language selection, device status, and common settings](docs/images/gui-en.png)
+![Windows v0.1.3 GUI in English, showing demo jobs that need review, are waiting, or have an unavailable source](docs/images/gui-en.png)
 
-Windows GUI: drop in videos or folders, choose the subtitle language and models, then start processing.
-The screenshot uses an empty queue and example relative paths (`outputs` / `work`), with no personal files
-or historical logs. See [Desktop GUI](#desktop-gui) for instructions.
+The v0.1.3 Windows screenshot uses demo jobs and example folders (`outputs` and `work`).
+See [Desktop GUI](#desktop-gui) for instructions.
 
 It ships two transcription backends, selectable with `--asr`:
 
@@ -352,41 +351,27 @@ per-script usage, the CUDA check, and troubleshooting, see [docs/USAGE.md](docs/
 
 ### Windows portable release
 
-The easiest Windows entry point is the portable
-[latest release](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest):
+1. Download every `jp2zh-video-subs-windows-x64-cuda-program.7z.*` volume from the
+   [latest release](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest).
+2. Put all volumes in one directory and extract from `.7z.001` with 7-Zip or NanaZip.
+3. Double-click `jp2zh-subtitle-tool.exe` in the extracted folder.
+4. Open **Manage models…**, click **Select current configuration**, choose a download source, and click **Download selected**.
+   For manual setup with `hf.cmd`, see `INSTALL-EN.txt` on the release page.
 
-1. Download every `jp2zh-video-subs-windows-x64-cuda-program.7z.*` volume.
-2. Put all volumes in one directory and extract `.7z.001` with 7-Zip or NanaZip.
-3. Open a Command Prompt in the extracted `jp2zh-video-subs` folder and follow
-   `INSTALL-EN.txt` (or `INSTALL-CN.txt`) to download the required models with the relocatable
-   root-level `hf.cmd`.
-4. Double-click `jp2zh-subtitle-tool.exe`.
+When upgrading, extract to a new folder and copy your existing `models` folder into it. Back up any outputs or work files you want to keep.
+The package bundles Python, FFmpeg, and the CUDA runtime. A working NVIDIA driver is required.
+On first launch, the app lists missing models. After changing model files manually, click **Refresh** to check device status again.
 
-No system Python, FFmpeg, or CUDA Toolkit installation is required. A working NVIDIA driver
-is still required. The release contains no model weights, user or sample videos, subtitles, or
-similar content.
-On first launch, missing-model checks list the files that must be downloaded. Until
-`models\whisperseg\model.onnx` exists, the device panel reports speech segmentation as
-"not checked (model missing)" instead of guessing CPU. With the model installed, it reports
-CUDA, CPU, or a probe failure from a real ONNX Runtime session; use **Refresh** after changing
-model files.
+### Task queue and reports
 
-The GUI supports video/folder drag-and-drop, a visible task queue with one-click retry for failed/cancelled tasks, Anime/Qwen ASR, independent
-Simplified Chinese/Traditional Chinese/experimental English subtitle targets, compatible GalTransl/Sakura/Sugoi selection, common subtitle settings, advanced settings (including Traditional Chinese OpenCC profiles and external glossary files), live overall progress with detailed stage
-status, collapsible logs, cancellation, remembered settings, model-file checks, and
-successful-job cleanup policies. Expanded videos run sequentially so multiple model instances
-do not stack their VRAM usage.
+- Drop in videos or folders, choose the ASR model, subtitle language, and translator, then click **Start**.
+  Jobs run one at a time, with progress and logs in the GUI.
+- Unfinished jobs return when you reopen the app. If a source drive is temporarily offline, those jobs stay in the queue and available jobs can continue.
+  Reconnect the drive and click **Start** again. For failed or cancelled jobs, click **Retry failed** first.
+- Double-click a completed job, or right-click and select **View review / terms report…**, to open the available reports. The job status shows how many cues need review.
+- Use **Advanced settings…** to choose a Traditional Chinese OpenCC profile or load an external glossary.
 
-The **Manage models…** workflow described under [Download Models](#download-models) is included
-in this release. The manual `hf.cmd` workflow remains available as a fallback.
-
-The Windows package embeds Python 3.12, FFmpeg, PyTorch CUDA, ONNX Runtime CUDA, and CUDA-enabled
-llama.cpp. It has passed relocation to paths containing spaces and Chinese characters, native
-EXE startup without WSL, all three CUDA probes with the models installed, and end-to-end Anime +
-GalTransl processing. Qwen + GalTransl, Anime + Sakura 14B, and speaker colouring were also
-validated before publication. Manual native CUDA runs cover RTX 5080 and RTX 4080 Laptop
-12 GB systems; performance and memory use can still vary with the CPU, GPU, driver, model,
-and batch size.
+v0.1.3 passed native Windows startup checks and full runs of Anime + GalTransl and Qwen + GalTransl on an RTX 5080. See the [GUI test plan](docs/GUI_TEST_PLAN.md) for earlier validation records.
 
 ### Run the GUI from source
 
@@ -411,6 +396,8 @@ For `path/to/input.mp4`, the default outputs are:
 - `work/metrics.jsonl`: one JSON line of key quality metrics per processed video, only when `--quality-report` is set (entries, VAD coverage, kana residue, adjacent duplicates). Shared across videos and runs, for comparing tuning changes over time.
 - `outputs/input.zh-s.srt`: final Simplified-Chinese SRT. Traditional Chinese uses
   `.zh-t.srt`; English uses `.en.srt`.
+- `.review.json` records cues flagged for manual review and their original text. GalTransl and
+  Sakura also produce a `.terms.txt` report when a glossary is enabled.
 - `path/to/input.zh-s.ass`: bilingual ASS copied next to the input video, with the same
   target suffix (`.zh-t.ass` or `.en.ass` for the other targets). Bilingual
   output is on by default, so the ASS (not the SRT) is the artifact placed beside the
@@ -424,8 +411,9 @@ lines do not disappear immediately when speech ends. Bilingual ASS files take
 their timing from the translated SRT; Japanese text in ASS is aligned by subtitle
 index only.
 By default, a Chinese cue over 20 visible characters (including punctuation) is
-shown on two lines after the `。？！.!?` nearest its midpoint. It remains one SRT/ASS
-cue with the same timing; cues without suitable punctuation are not hard-split. Use
+split at the punctuation nearest its midpoint (`。？！.!?，、,`). Any closing quotation mark
+immediately after the punctuation stays on the first line. Both lines share the same cue timing.
+Without suitable punctuation, the original line is kept. Use
 `--display-wrap-max-chars 0` to disable this or pass another threshold.
 English wraps at word boundaries into at most two lines, using 60 characters as the default
 single-line trigger. The earlier two-source, 200-cue evaluation established that the more
@@ -458,8 +446,9 @@ ruff check scripts tests
 Shared pytest and Ruff settings live in `pyproject.toml`; `.editorconfig`
 standardizes UTF-8, LF line endings, indentation, and final newlines. Install
 `requirements.txt` first, or `requirements-gui.txt` when working on the desktop
-interface. CI remains intentionally deferred; CUDA inference and Windows
-portable acceptance are verified locally before a release.
+interface. GitHub Actions runs CPU tests, Ruff, shell syntax checks, and Qt translation
+catalog validation on pushes and pull requests to `main`. CUDA inference and the Windows
+portable package are tested separately before release. See the [CI workflow](.github/workflows/ci.yml).
 
 ## Git Policy
 
