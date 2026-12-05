@@ -250,7 +250,12 @@ def test_target_language_switches_translator_and_restores_chinese_choice(tmp_pat
     application()
     window = MainWindow(settings=window_settings(tmp_path))
     try:
-        initial_zh_font = window.font_combo.currentFont().family()
+        chosen_zh_font = (
+            window.font_combo.itemText(window.font_combo.count() - 1)
+            if window.font_combo.count() > 0
+            else window.font_combo.currentFont().family()
+        )
+        window.font_combo.setCurrentText(chosen_zh_font)
         initial_ja_font = window.ja_font_combo.currentFont().family()
         window.translator_combo.setCurrentIndex(window.translator_combo.findData(TranslatorPreset.SAKURA.value))
         window.batch_spin.setValue(7)
@@ -262,7 +267,7 @@ def test_target_language_switches_translator_and_restores_chinese_choice(tmp_pat
         assert not window.translator_combo.isEnabled()
         assert window.batch_spin.value() == 10
         assert window.wrap_spin.value() == 60
-        assert window._last_chinese_font == initial_zh_font
+        assert window._last_chinese_font == chosen_zh_font
         assert window._last_english_font == "Arial"
         assert window.ja_font_combo.currentFont().family() == initial_ja_font
         assert not window.context_spin.isEnabled()
@@ -274,7 +279,7 @@ def test_target_language_switches_translator_and_restores_chinese_choice(tmp_pat
         assert window.translator_combo.isEnabled()
         assert window.batch_spin.value() == 7
         assert window.wrap_spin.value() == 18
-        assert window.font_combo.currentFont().family() == initial_zh_font
+        assert window.font_combo.currentFont().family() == chosen_zh_font
         assert window.context_spin.isEnabled()
     finally:
         window.close()
