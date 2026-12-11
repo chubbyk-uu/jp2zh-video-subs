@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-Generate Simplified Chinese, Traditional Chinese, or experimental English subtitles from Japanese videos. The default output includes a translated SRT and a bilingual ASS. The development build also supports Japanese-only SRT output. Transcription, alignment, and translation run locally after the models are installed.
+Generate Simplified Chinese, Traditional Chinese, or experimental English subtitles from Japanese videos. The default output includes a translated SRT and a bilingual ASS. The tool also supports Japanese-only SRT output. Transcription, alignment, and translation run locally after the models are installed.
 
 | What you want to do | Start here |
 | --- | --- |
@@ -15,9 +15,9 @@ Generate Simplified Chinese, Traditional Chinese, or experimental English subtit
 
 The Windows portable package includes Python, FFmpeg, and the CUDA runtime. Extract from `.7z.001`, double-click `jp2zh-subtitle-tool.exe`, and use **Manage models…** to download the models for your configuration. Open `INSTALL-EN.txt` in the program folder for offline setup instructions.
 
-![Windows development GUI in English with Japanese SRT only selected at the 6 GiB GPU memory profile](docs/images/gui-en.png)
+![Windows GUI in English with Japanese SRT only selected at the 6 GiB GPU memory profile](docs/images/gui-en.png)
 
-The screenshot shows the development build with demo jobs. The Windows guide identifies options that require a development build.
+The screenshot shows demo jobs and the GPU memory profile and Japanese-only output added in v0.1.4.
 
 ## Command-line quick start
 

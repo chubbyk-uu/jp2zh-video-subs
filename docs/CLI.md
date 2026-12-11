@@ -144,7 +144,7 @@ Windows 原生运行时直接使用 `E:\videos\sample.mp4` 等盘符路径；仅
 
 ## 显存档位
 
-`--vram-profile 12|10|8|6` 让档位设置接管 ASR 批大小及对应翻译显存设置。如需手动调整 `--anime-batch-size` 或 `--qwen-batch-size`，省略档位参数。10、8、6 GiB 档用于 Anime + GalTransl 或仅用 Anime 生成日文 SRT。[各档位及最低可用显存](WINDOWS.md#显存档位与批量处理开发版)
+`--vram-profile 12|10|8|6` 让档位设置接管 ASR 批大小及对应翻译显存设置。如需手动调整 `--anime-batch-size` 或 `--qwen-batch-size`，省略档位参数。10、8、6 GiB 档用于 Anime + GalTransl 或仅用 Anime 生成日文 SRT。[各档位及最低可用显存](WINDOWS.md#显存档位与批量处理)
 
 ```bash
 python scripts/video_to_zh_srt.py "path/to/input.mp4" --japanese-only --vram-profile 6

@@ -9,7 +9,7 @@
 3. Double-click `jp2zh-subtitle-tool.exe` in the extracted folder. Choose a writable location with enough free space, such as `D:\Tools\jp2zh-video-subs\`.
 4. When upgrading, extract to a new folder and copy your existing `models` folder into it. Keep the old installation until the new one works. To reuse old work and outputs, point the GUI to their existing folders.
 
-The latest published release is v0.1.3. GPU memory profiles, staged queues, separate Japanese SRT output, and continuation after GPU memory interruptions are features of the current development build. v0.1.3 has an ASR batch-size control. [v0.1.3 release notes](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/tag/v0.1.3) · [Download its INSTALL-EN.txt](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/download/v0.1.3/INSTALL-EN.txt)
+This guide applies to portable releases from v0.1.4 onward. If you use v0.1.3, see the setup file for that release. Its ASR batch-size control is in the main window. [v0.1.3 release notes](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/tag/v0.1.3) · [Download its INSTALL-EN.txt](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/download/v0.1.3/INSTALL-EN.txt)
 
 ## Create your first subtitles
 
@@ -29,8 +29,8 @@ For a video called `sample.mp4`, the translated filename uses `.zh-s`, `.zh-t`, 
 | --- | --- | --- |
 | Translated and bilingual subtitles | Choose a translation language and leave **Generate bilingual ASS** enabled | Translated SRT and bilingual ASS. The translation appears above the Japanese line |
 | Translated SRT only | Clear **Generate bilingual ASS** | Translated SRT |
-| Save Japanese alongside a translation (development build) | Select **Also save Japanese SRT** | The selected translated output plus `sample.ja.srt` |
-| Transcribe Japanese only (development build) | Choose **Japanese SRT only** as the subtitle language | `sample.ja.srt`. Install the ASR models and run without translation |
+| Save Japanese alongside a translation | Select **Also save Japanese SRT** | The selected translated output plus `sample.ja.srt` |
+| Transcribe Japanese only | Choose **Japanese SRT only** as the subtitle language | `sample.ja.srt`. Install the ASR models and run without translation |
 
 **Copy subtitles beside video** copies the ASS in bilingual mode or the translated SRT when bilingual output is off. A separate Japanese SRT is copied too if selected. Videos with the same name can collide when they share an output or work folder. Rename the videos or run them in separate batches with different folders.
 
@@ -38,7 +38,7 @@ For a video called `sample.mp4`, the translated filename uses `.zh-s`, `.zh-t`, 
 
 Double-click a completed job or use its context menu to open available review or terminology reports. Experimental English uses Sugoi. Review those translations manually. Use **Advanced settings…** to adjust Traditional Chinese conversion, the glossary, fonts, and colours. Colouring by speaker gender requires an additional model from the model manager.
 
-## GPU memory and queues (development build)
+## GPU memory and queues
 
 | GPU memory profile | Supported models and settings |
 | --- | --- |
@@ -57,10 +57,10 @@ The 10, 8, and 6 GiB profiles also support Japanese-only Anime transcription. Ga
 | Situation | What to do |
 | --- | --- |
 | The app reports missing models | Open **Manage models…** and select the current configuration again. Click **Refresh** after manually changing model files |
-| A job pauses for GPU memory (development build) | Free VRAM or choose a lower profile, then click **Continue unfinished tasks**. The app checks which completed stages can be reused |
+| A job pauses for GPU memory | Free VRAM or choose a lower profile, then click **Continue unfinished tasks**. The app checks which completed stages can be reused |
 | You cancelled a job or one video failed | Read the log, fix the issue, and click **Retry failed**. Enable **Resume completed stages** to reuse verified results, then click **Start** |
 | The source is unavailable after restarting | Reconnect the drive, confirm the original path is available, and click **Start** |
-| You want to rerun a completed job (development build) | Right-click it and choose **Reprocess with current settings**, then click **Start**. Clear **Resume completed stages** to start over |
+| You want to rerun a completed job | Right-click it and choose **Reprocess with current settings**, then click **Start**. Clear **Resume completed stages** to start over |
 | The EXE will not open | Check that all archive volumes were extracted. Run `launch-debug.cmd` in the program folder to see the error |
 | The player does not show subtitles | Check for a subtitle beside the video or load it manually. Select the ASS for bilingual subtitles |
 
