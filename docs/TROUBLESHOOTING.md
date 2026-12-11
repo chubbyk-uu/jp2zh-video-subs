@@ -1,0 +1,69 @@
+# 常见故障与排查
+
+[文档目录](README.md) · [Windows 故障处理](WINDOWS.md#中断或失败后怎么做)
+
+## 常见故障
+
+### 模型文件缺失
+
+如果报错类似：
+
+```text
+Missing Qwen ASR model: .../models/Qwen3-ASR-1.7B
+Missing Qwen forced aligner: .../models/Qwen3-ForcedAligner-0.6B
+Missing GalTransl model: .../models/Sakura-GalTransl-7B-v3.7-GGUF/Sakura-Galtransl-7B-v3.7.gguf
+```
+
+按 [源码安装与模型下载](INSTALL.md#下载模型) 一节重新下载，并确认目录名和文件名没有改动。默认主线需要 anime-whisper、
+WhisperSeg、Qwen forced aligner 和 GalTransl；Qwen ASR 模型只在 `--asr qwen` 时需要；
+Sakura 模型只在 `--translator sakura` 时需要；Sugoi 模型只在英文目标时需要。OpenCC
+是程序依赖，不是模型，源码安装随 `requirements.txt` 安装，Windows 绿色包会直接内置。
+也可点模型状态旁的“管理模型…”下载或续传；程序根目录下的 `hf.cmd` 可用于手动安装。
+
+### 翻译速度很慢
+
+通常是 `llama-cpp-python` 没有启用 CUDA，或者 GPU 显存不足导致部分层在 CPU 上运行。先按 [CUDA 检查](#cuda-检查) 中的步骤确认。显式选用 6 GiB 档位时，部分翻译层由 CPU 分担，耗时可能增加。
+
+如果是 Qwen ASR 阶段 CUDA 显存不足，降低 `--qwen-batch-size`（默认 `24`）。
+
+### `ffmpeg` 找不到
+
+安装 FFmpeg，并确认命令在 `PATH` 中：
+
+```bash
+sudo apt install -y ffmpeg
+ffmpeg -version
+```
+
+### 输出字幕串入前文
+
+降低或关闭翻译上下文：
+
+```bash
+python scripts/video_to_zh_srt.py path/to/input.mp4 --context-size 0
+```
+
+### 字幕有漏识别
+
+`--asr qwen` 默认由 WhisperSeg 决定哪些语音切片会送入 Qwen。如果整段语音岛被漏掉，先尝试调低
+`--qwen-whisperseg-threshold`，或调整 `--qwen-whisperseg-max-group` /
+`--qwen-whisperseg-chunk-threshold`。作为兜底，`--asr qwen --no-qwen-vad-chunks`
+会均匀平铺整条时间轴，不跳过任何区域。
+
+### 字幕有重复内容
+
+先确认重复出现在日文听写稿还是译文。可生成质量报告查看 `suspicious_adjacent_duplicates`、`japanese_kana_left` 和 `possible_japanese_or_traditional_left`。这些字段用于定位待复核条目。若日文正常而译文与上句重复，可试着降低 `--context-size`，并检查对应的 `.review.json`。
+
+## CUDA 检查
+
+验证 `llama-cpp-python` 是否启用了 CUDA：
+
+```bash
+python - <<'PY'
+import llama_cpp
+info = llama_cpp.llama_print_system_info()
+print(info.decode() if isinstance(info, bytes) else info)
+PY
+```
+
+上述命令查看 llama.cpp 构建能力。处理视频时，在日志中确认 CUDA 设备和实际卸载到 GPU 的层数。Windows GUI 也可点击“刷新”检查 PyTorch、语音切分和翻译组件。

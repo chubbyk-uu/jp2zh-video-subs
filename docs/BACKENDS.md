@@ -1,6 +1,6 @@
 # 识别与翻译后端对比
 
-> 详细文档，仅提供中文。项目总览与上手见 [README.md](../README.md)（中文）/ [README-EN.md](../README-EN.md)（English）。
+[文档目录](README.md) · [源码安装与模型下载](INSTALL.md#下载模型) · [配置与默认值](CONFIGURATION.md)
 
 用 `--asr` 选识别后端（默认 `anime`），用 `--target-language` 选字幕语言，再由
 `--translator` 选择兼容翻译后端。本文逐项对比两条识别线和三套翻译后端。
@@ -21,16 +21,12 @@ python scripts/video_to_zh_srt.py path/to/input.mp4 --asr qwen      # Qwen 对�
 3. 相邻 semantic scene 的 padded WhisperSeg 结果先归并为一套 canonical frame，避免边界重叠区被重复识别，同时保留只在单侧检出的弱语音。`litagin/anime-whisper` 再逐 frame 识别文本，anime cleaner 清理省略号-only 和短重复伪迹。
 4. 默认 `aligner_fallback` 用 `Qwen3-ForcedAligner-0.6B` 给 anime 文本分配逐字时间。整段对齐异常时沿用 VAD-guided frame fallback；即使整段看似正常，只要某个原始文本单元缺失、零跨度或与前一单元挤在同一起点，也只把该局部单元回退到对应的 VAD 时间，不牵连同 frame 内的正常对齐。最终 cue 以 anime 原文标点为边界依据，并保留 80 字 / 8 秒安全上限。`--anime-timestamp-mode vad_only` 仍可用于 A/B 对比。
 
-最终中文显示层独立于上述 ASR cue 塑形：超过 20 个可见字符时，会在最接近中点的
-`。？！.!?` 后插入显示换行。它不增加字幕条数，也不改变时间轴；ASS 将该换行写为 `\N`。
-`--display-wrap-max-chars 0` 可关闭。
-
 需要对比时可以用 `--asr qwen`；也可用 `--anime-scene-backend none` 关闭 semantic scene 做 A/B。
 
 ### Qwen 主线的工作方式
 
 1. Qwen 默认用 WhisperSeg 做 frame（`--qwen-vad-backend whisperseg`）：`max_speech=5.0` 是软目标，使用 1 秒回看和 8 秒硬上限选择概率谷；其余参数为 `max_group=6.0`、`chunk_threshold=1.0`、`min_frame=0.1`、`threshold=0.35`。
-2. Qwen 默认直接使用短 WhisperSeg frame（`--qwen-whisperseg-context-mode none`）。`merge` 仍可用于实验，但当前测试里更长的 merge 窗口会增加 Qwen 幻觉和尾部漂移，所以不是默认。`pad` 模式及其 pre/post/ratio 参数已从 CLI 删除；它曾是额外 per-frame context expansion，和 semantic scene processing window 不是一回事。无论 `none` 还是 `merge`，Qwen 都只听 owned WhisperSeg frame 的精确首尾；`--qwen-scene-asr-pad-seconds 0.35` 只扩展 WhisperSeg 的 scene 输入窗口，不会扩展最终 Qwen job。
+2. Qwen 默认按短 WhisperSeg frame 听写（`--qwen-whisperseg-context-mode none`）。实验性的 `merge` 模式可把相邻帧合为一个听写窗口，较长的窗口曾增加幻觉和尾部漂移。`--qwen-scene-asr-pad-seconds 0.35` 只扩展 WhisperSeg 的场景输入窗口。
 3. 切片分批送入 `Qwen3-ASR-1.7B`；生成参数默认也是 WJ 风格：`max_new_tokens=4096`、`repetition_penalty=1.1`、动态预算 `20` tokens/音频秒。
 4. 模型带标点的 `result.text` 提供听写文本，`Qwen3-ForcedAligner-0.6B` 提供逐字时间。按标点分句时，也会参考对齐结果中原本存在的长停顿。压缩单字时长产生的空隙不会触发断句。同一 clip 内相邻字幕可以在同一语音区间内合并，合并仍受间隔低于 1.5 秒、最多 80 个内容字符和 8 秒的限制。
 5. Qwen 默认开启 semantic scene，让 WhisperSeg frame 不跨声学场景边界。如果 forced aligner 把一个切片的词压到异常时间段里，Qwen 线会先用 VAD-guided fallback recovery 修复，再进入字幕塑形。step-down retry 已实现但默认关闭。
@@ -56,6 +52,7 @@ Qwen A/B 对比时，如果想关掉 VAD 切片、回退到固定 30 秒均匀�
 
 | 目标语言 | 可用翻译后端 | 输出路径 |
 |---|---|---|
+| 日文 `--japanese-only` | 跳过翻译 | 直接输出日文听写 SRT |
 | 简体中文 `zh-Hans`（默认） | `galtransl`（默认）、`sakura` | 直接日译中 |
 | 繁体中文 `zh-Hant` | `galtransl`、`sakura` | 先生成简体，再用 OpenCC 通用 `s2t` 转繁体 |
 | 英文 `en`（实验性） | `sugoi` | Sugoi 直接日译英，输出需人工复核 |

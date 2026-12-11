@@ -4,6 +4,9 @@ jp2zh-video-subs Windows CUDA Portable Setup
 The application archive contains no model weights, user videos, or sample subtitles. It needs no
 system Python, FFmpeg, or CUDA Toolkit, but Windows must have a working NVIDIA driver.
 
+The online Windows user guide covers your first subtitles, batch processing, and troubleshooting:
+https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS-EN.md
+
 1. Extract the application
 
 - Download jp2zh-video-subs-windows-x64-cuda-program.7z.001 and every following volume with the same base name.

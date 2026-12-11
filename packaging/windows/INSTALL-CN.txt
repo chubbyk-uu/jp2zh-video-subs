@@ -4,6 +4,9 @@ jp2zh-video-subs Windows CUDA 绿色版安装说明
 程序包不包含模型权重、用户视频或示例字幕。解压后无需另装 Python、FFmpeg 或 CUDA Toolkit，
 但 Windows 必须已安装可用的 NVIDIA 驱动。
 
+完整的 Windows 使用手册包含第一次生成字幕、批量处理和常见故障：
+https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS.md
+
 1. 解压程序包
 
 - 下载 jp2zh-video-subs-windows-x64-cuda-program.7z.001 及所有同名后续分卷。

@@ -37,11 +37,11 @@
 
 ## 工具与验证
 
-- 新增 [plan_evaluation_expansion.py](../scripts/plan_evaluation_expansion.py)：锁定时间分组、种子、锚点和来源摘要；验证提取后的 ID、集合、分组、窗口及源摘要，拒绝重复 ID、集合改动和来源变化。
-- [prepare_evaluation_samples.py](../scripts/prepare_evaluation_samples.py) 保留配置中的集合和分组元数据，后续生成的缓存标识包括集合及配置摘要。
-- [build_evaluation_packet.py](../scripts/build_evaluation_packet.py) 的页面和 JSON 标注集合、代理分组及证据限制，不再把所有新片段写成开发集。
-- [freeze_evaluation_reference.py](../scripts/freeze_evaluation_reference.py) 保留集合与分组证据，参考标识额外绑定完整清单摘要；旧冻结版本不覆盖。
-- [run_evaluation_translation.py](../scripts/run_evaluation_translation.py) 增加显式 `--gpu-layers 0` CPU 路径，默认 GPU 设置不变；记录请求的卸载层数，不把 CPU 耗时混入 GPU 测速。
+- 新增 [plan_evaluation_expansion.py](../../../scripts/plan_evaluation_expansion.py)：锁定时间分组、种子、锚点和来源摘要；验证提取后的 ID、集合、分组、窗口及源摘要，拒绝重复 ID、集合改动和来源变化。
+- [prepare_evaluation_samples.py](../../../scripts/prepare_evaluation_samples.py) 保留配置中的集合和分组元数据，后续生成的缓存标识包括集合及配置摘要。
+- [build_evaluation_packet.py](../../../scripts/build_evaluation_packet.py) 的页面和 JSON 标注集合、代理分组及证据限制，不再把所有新片段写成开发集。
+- [freeze_evaluation_reference.py](../../../scripts/freeze_evaluation_reference.py) 保留集合与分组证据，参考标识额外绑定完整清单摘要；旧冻结版本不覆盖。
+- [run_evaluation_translation.py](../../../scripts/run_evaluation_translation.py) 增加显式 `--gpu-layers 0` CPU 路径，默认 GPU 设置不变；记录请求的卸载层数，不把 CPU 耗时混入 GPU 测速。
 
 本次已生成的提取清单沿用生成当时的旧状态标签与缓存格式；没有为更新描述而覆盖原清单。实际集合以预锁定清单及其验证为准，抽样限制以本记录为准；冻结参考绑定完整清单摘要，不能仅凭旧状态标签推断集合或采样方法。
 

@@ -87,7 +87,7 @@
 
 局限：单一评审、30 段；两版都通顺但含义不同的错误无法由不懂日文的观众识别，此测试衡量的是观看体验而非 ASR 真实准确率。
 
-工具：[ab_blind_test.py](../scripts/ab_blind_test.py)（`pipeline`／`asmr`／`build`／`score` 子命令）；页面、片段、揭盲映射和投票只放在被 Git 忽略的本地目录。实验为流水线子进程单独指定 `NUMBA_CACHE_DIR`：共享的旧 Numba 缓存曾使音频预处理段错误，清除 `/tmp/numba_cache` 后全套测试恢复正常。
+工具：[ab_blind_test.py](../../../scripts/ab_blind_test.py)（`pipeline`／`asmr`／`build`／`score` 子命令）；页面、片段、揭盲映射和投票只放在被 Git 忽略的本地目录。实验为流水线子进程单独指定 `NUMBA_CACHE_DIR`：共享的旧 Numba 缓存曾使音频预处理段错误，清除 `/tmp/numba_cache` 后全套测试恢复正常。
 
 ## 端到端观看盲测：ASMR 翻译
 
