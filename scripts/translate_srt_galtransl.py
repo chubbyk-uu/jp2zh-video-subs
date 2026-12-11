@@ -280,6 +280,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--n-gpu-layers", type=int, default=-1)
+    parser.add_argument("--n-ubatch", type=int, choices=range(1, 513), metavar="1..512",
+                        help="Physical prompt processing batch size")
     parser.add_argument("--flash-attn", action="store_true", help="Enable llama.cpp flash attention")
     parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--terms-report", type=Path)
@@ -290,8 +292,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    args = build_parser().parse_args()
+def load_model(args: argparse.Namespace) -> Llama:
+    n_ubatch = getattr(args, "n_ubatch", None)
+    return Llama(
+        model_path=str(args.model_path),
+        n_ctx=4096,
+        seed=args.seed,
+        flash_attn=args.flash_attn,
+        n_gpu_layers=args.n_gpu_layers,
+        verbose=False,
+        **({"n_ubatch": n_ubatch} if n_ubatch is not None else {}),
+    )
+
+
+def translate_file(args: argparse.Namespace, model_for_file=None, check_cancelled=None, report=print) -> None:
     raise_for_config_issues(
         validate_translation_config(config_from_namespace(args, GalTranslTranslateConfig))
     )
@@ -308,14 +322,7 @@ def main() -> None:
 
     terms_report_path = args.terms_report if args.terms_report else args.output.with_suffix(".terms.txt")
 
-    llm = Llama(
-        model_path=str(args.model_path),
-        n_ctx=4096,
-        seed=args.seed,
-        flash_attn=args.flash_attn,
-        n_gpu_layers=args.n_gpu_layers,
-        verbose=False,
-    )
+    llm = (model_for_file or load_model)(args) if entries else None
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with atomic_text_writer(args.output) as f:
@@ -349,7 +356,7 @@ def main() -> None:
             if len(review_rows) == before:
                 history.append(translated)
             prev_source, prev_translated = normalize_source(entry.text), translated
-            print(f"{entry.index}: {translated}", flush=True)
+            report(f"{entry.index}: {translated}")
 
         def translate_line(entry: Entry) -> str:
             """Translate one cue with the standalone cache and empty-result retry."""
@@ -387,6 +394,8 @@ def main() -> None:
 
         idx = 0
         while idx < len(entries):
+            if check_cancelled is not None:
+                check_cancelled()
             if previous_end is not None and entries[idx].start - previous_end > HISTORY_RESET_SECONDS:
                 history = []
                 prev_translated = None
@@ -433,19 +442,25 @@ def main() -> None:
                 emit(entry, retry_adjacent_duplicate(entry, translated), next_entry)
             previous_end = block[-1].end
             idx = k
+        if check_cancelled is not None:
+            check_cancelled()
 
     write_translation_review(args.output, review_rows)
-    print(f"Translation cache hits: {cache_hits}/{len(entries)}")
-    print(f"Adjacent duplicate retries resolved: {duplicate_resolved}/{duplicate_retries}")
+    report(f"Translation cache hits: {cache_hits}/{len(entries)}")
+    report(f"Adjacent duplicate retries resolved: {duplicate_resolved}/{duplicate_retries}")
     if batch_blocks:
-        print(f"Batch blocks fully accepted: {batch_full_blocks}/{batch_blocks}")
-        print(f"Batch blocks partially accepted: {batch_partial_blocks}/{batch_blocks}")
-        print(f"Batch blocks rescued by strict retry: {batch_rescued}")
-        print(f"Batch fallback slots: {batch_fallback_slots}")
-    print(f"Wrote {args.output}")
+        report(f"Batch blocks fully accepted: {batch_full_blocks}/{batch_blocks}")
+        report(f"Batch blocks partially accepted: {batch_partial_blocks}/{batch_blocks}")
+        report(f"Batch blocks rescued by strict retry: {batch_rescued}")
+        report(f"Batch fallback slots: {batch_fallback_slots}")
+    report(f"Wrote {args.output}")
     if not args.no_terms_report and glossary:
         write_terms_report(terms_report_path, term_issue_rows)
-        print(f"Terminology report: {terms_report_path}")
+        report(f"Terminology report: {terms_report_path}")
+
+
+def main() -> None:
+    translate_file(build_parser().parse_args(), report=lambda line: print(line, flush=True))
 
 
 if __name__ == "__main__":

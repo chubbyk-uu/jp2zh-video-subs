@@ -162,6 +162,7 @@ class WhisperSegVAD:
         )
         self.soft_split_lookback_s = max(0.0, float(soft_split_lookback_s))
         self.force_cpu = bool(force_cpu)
+        self.check_cancelled = None
         self.actual_device = "unloaded"
         self.requested_providers: list[str] = []
         self.providers: list[str] = []
@@ -170,6 +171,9 @@ class WhisperSegVAD:
         self._input = None
         self._outputs = None
         self._chunk_samples = int(_CHUNK_MS * _SAMPLE_RATE / 1000)
+
+    def ensure_loaded(self) -> None:
+        self._ensure_model()
 
     def _ensure_model(self) -> None:
         if self._session is not None:
@@ -221,6 +225,8 @@ class WhisperSegVAD:
 
         probs: List[np.ndarray] = []
         for i in range(0, len(audio), self._chunk_samples):
+            if self.check_cancelled is not None:
+                self.check_cancelled()
             chunk = audio[i : i + self._chunk_samples]
             frames = (len(chunk) + _FRAME_SAMPLES - 1) // _FRAME_SAMPLES
             if len(chunk) < self._chunk_samples:

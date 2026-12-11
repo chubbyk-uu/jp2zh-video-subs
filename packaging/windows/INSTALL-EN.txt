@@ -14,10 +14,11 @@ For example, after extracting to D:\Tools, the application root is:
 
 D:\Tools\jp2zh-video-subs\
 
-2. Download the default models
+2. Download the required models
 
-In newer builds, first double-click jp2zh-subtitle-tool.exe and then click **Manage models...**
-beside the model-status message:
+Double-click jp2zh-subtitle-tool.exe and choose the ASR model and subtitle language. For
+transcription alone, choose **Japanese SRT only** so that **Manage models...** selects only
+the ASR models for the current configuration.
 
 - Click **Select current configuration**, confirm the download source, and click
   **Download selected**.
@@ -90,9 +91,14 @@ Speaker-gender colouring:
 
 Double-click jp2zh-subtitle-tool.exe.
 
-The interface supports Simplified Chinese, Traditional Chinese, and English. Subtitle targets are
-Simplified Chinese, Traditional Chinese, and experimental English. English uses Sugoi and should be
-reviewed manually.
+The interface supports Simplified Chinese, Traditional Chinese, and English. Subtitle targets include
+Japanese SRT only, Simplified Chinese, Traditional Chinese, and experimental English. English uses
+Sugoi and should be reviewed manually. To keep a Japanese SRT alongside a translation, enable
+**Also save Japanese SRT**.
+
+Choose a **GPU memory profile** that fits your card. Profiles below 12 GiB support Anime
+transcription and GalTransl translation. For multiple videos, **Process queue by stage**
+groups audio extraction, transcription, and translation to reduce repeated model loading.
 
 5. Verify downloads
 

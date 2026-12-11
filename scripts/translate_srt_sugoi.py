@@ -140,8 +140,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    args = build_parser().parse_args()
+def load_model(args: argparse.Namespace) -> Llama:
+    return Llama(model_path=str(args.model_path), n_ctx=4096, n_gpu_layers=args.n_gpu_layers, seed=args.seed, flash_attn=args.flash_attn, verbose=False)
+
+
+def translate_file(args: argparse.Namespace, model_for_file=None, check_cancelled=None, report=print) -> None:
     raise_for_config_issues(
         validate_translation_config(config_from_namespace(args, SugoiTranslateConfig))
     )
@@ -154,7 +157,7 @@ def main() -> None:
     entries = parse_srt(args.input)
     if args.limit:
         entries = entries[: args.limit]
-    llm = Llama(model_path=str(args.model_path), n_ctx=4096, n_gpu_layers=args.n_gpu_layers, seed=args.seed, flash_attn=args.flash_attn, verbose=False)
+    llm = (model_for_file or load_model)(args) if entries else None
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fallback_slots = 0
@@ -162,6 +165,8 @@ def main() -> None:
     with atomic_text_writer(args.output) as output:
         index = 0
         while index < len(entries):
+            if check_cancelled is not None:
+                check_cancelled()
             block = [entries[index]]
             cursor = index + 1
             while (
@@ -181,15 +186,22 @@ def main() -> None:
                                         "candidate": text, "issues": ["unsafe_english"],
                                         "action": "review_placeholder", "output": "[Translation needs review]"})
                     text = "[Translation needs review]"
-                    print(f"Translation warning: cue {entry.index}: unsafe_english; review_placeholder", flush=True)
+                    report(f"Translation warning: cue {entry.index}: unsafe_english; review_placeholder")
                 next_index = index + offset + 1
                 next_entry = entries[next_index] if next_index < len(entries) else None
                 write_entry(output, entry, text, next_entry, args.lead_out_seconds, args.min_display_seconds)
-                print(f"{entry.index}: {text}", flush=True)
+                report(f"{entry.index}: {text}")
             index = cursor
+        if check_cancelled is not None:
+            check_cancelled()
+
     write_translation_review(args.output, review_rows)
-    print(f"Batch fallback slots: {fallback_slots}")
-    print(f"Wrote {args.output}")
+    report(f"Batch fallback slots: {fallback_slots}")
+    report(f"Wrote {args.output}")
+
+
+def main() -> None:
+    translate_file(build_parser().parse_args(), report=lambda line: print(line, flush=True))
 
 
 if __name__ == "__main__":

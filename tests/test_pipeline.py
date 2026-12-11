@@ -9,7 +9,7 @@ import pytest
 
 from atomic_io import atomic_text_writer
 from pipeline_configs import DEFAULT_WHISPERSEG_MODEL
-from pipeline_runtime import CancellationToken, EventWriter, PipelineCancelled
+from pipeline_runtime import CancellationToken, EventWriter, GpuMemoryError, PipelineCancelled
 from video_to_zh_srt import (
     JobLog,
     VideoJob,
@@ -377,6 +377,15 @@ def test_run_stage_command_emits_failed_event(tmp_path):
     assert [payload["event"] for payload in payloads] == ["stage_started", "stage_failed"]
     assert payloads[-1]["stage"] == "translate"
     assert "returned non-zero exit status 4" in payloads[-1]["error"]
+
+
+def test_failed_child_reports_gpu_allocation_error(tmp_path):
+    log = JobLog(tmp_path / "pipeline.log")
+    try:
+        with pytest.raises(GpuMemoryError, match="CUDA out of memory"):
+            run([sys.executable, "-c", "raise RuntimeError('CUDA out of memory')"], log)
+    finally:
+        log.close()
 
 
 def test_run_stage_command_emits_cancelled_event(tmp_path):
@@ -1317,6 +1326,52 @@ def test_build_translate_command_forwards_glossary_and_no_glossary(tmp_path):
     assert "--no-glossary" in cmd
 
 
+@pytest.mark.parametrize("profile,batch,extra", [(12, 24, []), (10, 24, []),
+                                                  (8, 24, ["--n-ubatch", "128"]),
+                                                  (6, 8, ["--n-gpu-layers", "18"])])
+def test_vram_profile_configures_both_inference_stages(tmp_path, profile, batch, extra):
+    from argparse import Namespace
+    from video_to_zh_srt import asr_config_for_command, build_translate_command, translation_provenance
+
+    args = Namespace(asr="anime", translator="galtransl", vram_profile=profile,
+                     anime_batch_size=1, anime_text_batch_size=99, context_size=6,
+                     translate_batch_size=8, lead_out_seconds=0.5, min_display_seconds=1.5)
+    config = asr_config_for_command(args)
+    assert (config.batch_size, config.text_batch_size) == (batch, 0)
+    command = build_translate_command(args, tmp_path / "in.srt", tmp_path / "out.srt")
+    actual = [part for flag in ("--n-ubatch", "--n-gpu-layers")
+              if flag in command for part in command[command.index(flag):command.index(flag) + 2]]
+    assert actual == extra
+    provenance = translation_provenance(args)
+    assert provenance["context_size"] == 6 and provenance["translate_batch_size"] == 8
+    if extra:
+        assert provenance["translation_" + extra[0].removeprefix("--n-").replace("-", "_")] == int(extra[1])
+
+
+@pytest.mark.parametrize("total, free, stage, error", [
+    (6000, 5119, "translate", "5119 MiB free, 5120 MiB required"),
+    (6000, 5120, "translate", None),
+    (6000, 4096, "asr", None),
+    (4000, 3900, "asr", "GPU capacity is 4000 MiB"),
+    (6000, 7000, "asr", "Could not verify available CUDA memory"),
+])
+def test_gpu_stage_preflight_uses_current_memory(monkeypatch, total, free, stage, error):
+    from argparse import Namespace
+    from video_to_zh_srt import check_profile_memory
+
+    payload = json.dumps({"torch_cuda": True, "gpu_total_bytes": total * 1024**2, "gpu_free_bytes": free * 1024**2})
+    popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda _cmd, **kwargs: popen(
+        [sys.executable, "-c", f"print('CUDA log'); print({payload!r})"], **kwargs
+    ))
+    args = Namespace(vram_profile=6, asr="anime", translator="galtransl")
+    if error:
+        with pytest.raises(GpuMemoryError, match=error):
+            check_profile_memory(args, stage, CancellationToken())
+    else:
+        check_profile_memory(args, stage, CancellationToken())
+
+
 def test_validate_runtime_args_rejects_glossary_for_sugoi_and_invalid_opencc(tmp_path):
     import argparse
 
@@ -1474,3 +1529,864 @@ def test_translation_failure_preserves_glossary_matching_previous_snapshot_name(
 
     assert glossary.read_text(encoding="utf-8") == content
     assert len(snapshots) == 1 and not snapshots[0].parent.exists()
+
+
+def test_staged_queue_waits_for_audio_and_asr_barriers_and_isolates_failures():
+    from staged_queue import run_staged_queue
+
+    second_started = threading.Event()
+    extracted = []
+    recognised = []
+    finished = []
+
+    def extract(job):
+        if job == 0:
+            assert second_started.wait(2)
+        if job == 1:
+            second_started.set()
+            raise ValueError("unreadable audio")
+        extracted.append(job)
+
+    def transcribe(job):
+        assert set(extracted) == {0, 2, 3}
+        if job == 2:
+            raise ValueError("bad ASR input")
+        recognised.append(job)
+
+    def finish(job):
+        assert recognised == [0, 3]
+        finished.append(job)
+
+    result = run_staged_queue(
+        [0, 1, 2, 3], extract=extract, transcribe=transcribe, finish=finish,
+        extraction_workers=2, cancel_token=CancellationToken(),
+        can_continue=lambda error: isinstance(error, ValueError),
+    )
+    assert [job for job, _ in result] == [1, 2]
+    assert finished == [0, 3]
+
+
+def test_staged_queue_cancellation_drains_started_extractions():
+    from staged_queue import run_staged_queue
+
+    token = CancellationToken()
+    workers_started = threading.Barrier(2)
+    stopped = []
+
+    def extract(job):
+        workers_started.wait(timeout=2)
+        try:
+            token.request()
+            token.raise_if_cancelled()
+        finally:
+            stopped.append(job)
+
+    with pytest.raises(PipelineCancelled):
+        run_staged_queue(
+            [0, 1, 2], extract=extract, transcribe=lambda _: pytest.fail("started ASR"),
+            finish=lambda _: pytest.fail("started translation"), extraction_workers=2,
+            cancel_token=token, can_continue=lambda _: True,
+        )
+    assert sorted(stopped) == [0, 1]
+
+
+@pytest.mark.parametrize("reuse_translation_model", [False, True])
+def test_staged_entry_uses_task_ids_and_revalidates_resume(tmp_path, monkeypatch, reuse_translation_model):
+    import wave
+
+    import video_to_zh_srt as pipeline
+
+    videos = [tmp_path / name for name in ("日本語 A.mp4", "bad.mp4", "B.mp4")]
+    for video in videos:
+        video.touch()
+    manifest, events = tmp_path / "tasks.json", tmp_path / "events.jsonl"
+    pipeline.atomic_write_json(manifest, {
+        "schema_version": 1, "run_id": "run",
+        "tasks": [{"task_id": f"id-{i}", "video": str(video)} for i, video in enumerate(videos)],
+    })
+    monkeypatch.setattr(pipeline, "require_file", lambda *_: None)
+    monkeypatch.setattr(pipeline.shutil, "which", lambda _: "ffmpeg")
+    monkeypatch.setattr(pipeline, "asr_provenance_matches", lambda path, *_: path.is_file())
+    monkeypatch.setattr(pipeline, "write_asr_provenance", lambda path, *_: path.touch())
+    called = []
+
+    def fake_run(command, *_):
+        if command[0] == "ffmpeg":
+            name = Path(command[3]).stem
+            called.append(("audio", name))
+            if name == "bad":
+                raise OSError("bad video")
+            with wave.open(command[-1], "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                wav.writeframes(b"\x00\x00")
+
+    def fake_stage(stage, command, *_args, **kwargs):
+        if stage == "asr":
+            ja = Path(command[3])
+            called.append(("asr", ja.name.split(".ja.srt")[0]))
+            ja.write_text("1\n00:00:00,000 --> 00:00:01,000\n日本語\n", encoding="utf-8")
+        else:
+            source = Path(command[2])
+            called.append(("translate", source.name.split(".ja.srt")[0]))
+            output = Path(command[command.index("--output") + 1])
+            if session := kwargs.get("translation_session"):
+                session.translate(command[2:], CancellationToken(), lambda _: None)
+            else:
+                output.write_text(source.read_text(encoding="utf-8").replace("日本語", "日语"), encoding="utf-8")
+
+    class FakeTranslationSession:
+        def __init__(self, backend):
+            assert backend == "galtransl"
+
+        def translate(self, argv, cancel_token, report):
+            cancel_token.raise_if_cancelled()
+            output = Path(argv[argv.index("--output") + 1])
+            output.write_text(Path(argv[0]).read_text(encoding="utf-8"), encoding="utf-8")
+
+        def close(self):
+            called.append(("release", "galtransl"))
+
+    monkeypatch.setattr(pipeline, "StagedTranslation", FakeTranslationSession)
+    monkeypatch.setattr(pipeline, "run", fake_run)
+    monkeypatch.setattr(pipeline, "run_stage_command", fake_stage)
+    monkeypatch.setattr(pipeline, "wrap_srt_display_file", lambda *_: 0)
+
+    argv = ["pipeline", "--queue-manifest", str(manifest), "--event-log", str(events),
+            "--work-dir", str(tmp_path / "work"), "--output-dir", str(tmp_path / "out"),
+            "--no-bilingual", "--output-japanese", "--resume"]
+    if reuse_translation_model:
+        argv.append("--reuse-translation-model")
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as first:
+        pipeline.main()
+    assert first.value.code == 1
+    release = [("release", "galtransl")] if reuse_translation_model else []
+    assert called == [
+        ("audio", "日本語 A"), ("audio", "bad"), ("audio", "B"),
+        ("asr", "日本語 A"), ("asr", "B"), ("translate", "日本語 A"), ("translate", "B"),
+    ] + release
+    payload = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
+    assert {event["run_id"] for event in payload} == {"run"}
+    assert [event["task_id"] for event in payload if event["event"] == "job_completed"] == ["id-0", "id-2"]
+    assert [event["task_id"] for event in payload if event["event"] == "job_failed"] == ["id-1"]
+    completed = [event for event in payload if event["event"] == "job_completed"]
+    for event in completed:
+        exported = Path(event["outputs"]["ja_srt"])
+        assert exported.parent == tmp_path / "out"
+        assert exported.read_bytes() == (tmp_path / exported.name).read_bytes()
+        assert "日本語" in exported.read_text(encoding="utf-8")
+
+    called.clear()
+    with pytest.raises(SystemExit):
+        pipeline.main()
+    assert called == [("audio", "bad")] + release
+
+    # A damaged video-side copy invalidates only its job's final receipt.
+    copied = tmp_path / "B.ja.srt"
+    copied.unlink()
+    called.clear()
+    with pytest.raises(SystemExit):
+        pipeline.main()
+    assert copied.read_bytes() == (tmp_path / "out" / copied.name).read_bytes()
+    assert called == [("audio", "bad")] + release
+
+
+def test_staged_extract_keeps_previous_audio_if_source_changes(tmp_path, monkeypatch):
+    import wave
+
+    import video_to_zh_srt as pipeline
+
+    source = tmp_path / "video.mp4"
+    source.write_bytes(b"source")
+    audio = tmp_path / "video.wav"
+    audio.write_bytes(b"previous result")
+    source_identity = pipeline.file_stat_identity(source)
+
+    def write_partial(command, *_args):
+        with wave.open(command[-1], "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\x00\x00")
+        source.write_bytes(b"replacement video")
+
+    monkeypatch.setattr(pipeline, "run", write_partial)
+    with pytest.raises(RuntimeError, match="Source video changed"):
+        pipeline.extract_audio(source, audio, expected_source=source_identity)
+    assert audio.read_bytes() == b"previous result"
+    assert not audio.with_suffix(".wav.part").exists()
+
+
+def test_staged_queue_stops_dispatch_on_shared_failure():
+    import errno
+
+    from staged_queue import run_staged_queue
+
+    token = CancellationToken()
+    attempted = []
+
+    def extract(job):
+        attempted.append(job)
+        raise OSError(errno.ENOSPC, "work disk full")
+
+    with pytest.raises(OSError, match="work disk full"):
+        run_staged_queue(
+            [0, 1], extract=extract, transcribe=lambda _: pytest.fail("started ASR"),
+            finish=lambda _: pytest.fail("started translation"), extraction_workers=1,
+            cancel_token=token, can_continue=lambda _: False,
+        )
+    assert attempted == [0]
+    assert token.is_cancelled()
+
+
+def test_run_propagates_log_failure_and_stops_child(tmp_path):
+    import errno
+
+    class UnwritableLog(JobLog):
+        def write_raw(self, text):
+            raise OSError(errno.ENOSPC, "log disk full")
+
+    log = UnwritableLog(tmp_path / "pipeline.log")
+    try:
+        with pytest.raises(OSError, match="log disk full"):
+            run([sys.executable, "-u", "-c", "print('ready'); import time; time.sleep(5)"], log)
+    finally:
+        log.close()
+
+
+def test_staged_queue_finishes_only_after_releasing_shared_translator():
+    from staged_queue import run_staged_queue
+
+    order = []
+    failures = run_staged_queue(
+        [0, 1], extract=lambda job: order.append(("extract", job)),
+        transcribe=lambda job: order.append(("asr", job)),
+        translate=lambda job: order.append(("translate", job)),
+        release_translator=lambda: order.append(("release", None)),
+        finish=lambda job: order.append(("finish", job)),
+        extraction_workers=1, cancel_token=CancellationToken(), can_continue=lambda _: False,
+    )
+    assert not failures
+    assert order == [
+        ("extract", 0), ("extract", 1), ("asr", 0), ("asr", 1),
+        ("translate", 0), ("translate", 1), ("release", None), ("finish", 0), ("finish", 1),
+    ]
+
+
+def test_staged_anime_phases_release_models_and_skip_failed_jobs():
+    from staged_queue import run_staged_queue
+
+    order = []
+
+    def generate(job):
+        order.append(("generate", job))
+        if job == 1:
+            raise ValueError("bad audio")
+
+    failures = run_staged_queue(
+        [0, 1], extract=lambda job: None,
+        prepare_asr=lambda job: order.append(("prepare", job)),
+        release_vad=lambda: order.append(("release-vad", None)),
+        generate_asr_text=generate,
+        release_asr_text=lambda: order.append(("release-text", None)),
+        transcribe=lambda job: order.append(("align", job)),
+        release_asr=lambda: order.append(("release-asr", None)),
+        finish=lambda job: order.append(("finish", job)),
+        extraction_workers=1, cancel_token=CancellationToken(), can_continue=lambda _: True,
+    )
+    assert [job for job, _ in failures] == [1]
+    assert order == [
+        ("prepare", 0), ("prepare", 1), ("release-vad", None),
+        ("generate", 0), ("generate", 1), ("release-text", None),
+        ("align", 0), ("release-asr", None), ("finish", 0),
+    ]
+
+
+def test_asr_stage_checkpoint_rejects_changed_input_and_edited_artifact(tmp_path):
+    from staged_asr import StagedAsr
+
+    path = tmp_path / "frames.json"
+    source = {"audio": "one"}
+    data = [[{"start": 0, "end": 1}], "fixed"]
+    StagedAsr.save_checkpoint(path, source, data)
+    assert StagedAsr.checkpoint(path, source) == data
+    assert StagedAsr.checkpoint(path, {"audio": "two"}) is None
+    payload = json.loads(path.read_text())
+    payload["data"][0][0]["end"] = 5
+    path.write_text(json.dumps(payload))
+    assert StagedAsr.checkpoint(path, source) is None
+
+
+def test_staged_output_reuses_valid_ass_after_copy_failure(tmp_path, monkeypatch):
+    import argparse
+
+    import video_to_zh_srt as pipeline
+
+    raw = tmp_path / "source"
+    raw.mkdir()
+    video = raw / "clip.mp4"
+    video.touch()
+    work = tmp_path / "work"
+    work.mkdir()
+    audio = work / "clip.wav"
+    audio.write_bytes(b"audio")
+    pipeline.write_audio_provenance(pipeline.audio_manifest_path(audio), video, audio)
+    ja_srt = work / "clip.ja.srt"
+    ja_srt.write_text("1")
+    output = tmp_path / "clip.zh-s.srt"
+    output.write_text("1")
+    args = argparse.Namespace(
+        bilingual=True, colour_by_speaker=False, quality_report=False,
+        no_copy_to_video_dir=False, resume=True, cleanup_policy="keep_all",
+    )
+    generated = []
+
+    def render(stage, *_args, **_kwargs):
+        assert stage == "ass"
+        generated.append(stage)
+        output.with_suffix(".ass").write_text("ASS")
+
+    def fail_copy(*_):
+        raise PermissionError("destination locked")
+
+    monkeypatch.setattr(pipeline, "build_bilingual_command", lambda *_: ["render"])
+    monkeypatch.setattr(pipeline, "run_stage_command", render)
+    with monkeypatch.context() as failure:
+        failure.setattr(pipeline, "atomic_copy_file", fail_copy)
+        log = JobLog(work / "pipeline.log")
+        try:
+            with pytest.raises(PermissionError, match="locked"):
+                pipeline.process_output_stages(args, video, output, work, audio, ja_srt, log,
+                                               EventWriter(), CancellationToken(), 1, 1, True)
+        finally:
+            log.close()
+
+    log = JobLog(work / "pipeline.log")
+    try:
+        pipeline.process_output_stages(args, video, output, work, audio, ja_srt, log,
+                                       EventWriter(), CancellationToken(), 1, 1, True)
+    finally:
+        log.close()
+    assert generated == ["ass"]
+    assert (raw / "clip.zh-s.ass").read_text() == "ASS"
+
+
+@pytest.mark.parametrize("bilingual,copy", [(True, True), (False, True), (False, False)])
+def test_exported_japanese_survives_final_only_cleanup(tmp_path, monkeypatch, bilingual, copy):
+    import argparse
+    import video_to_zh_srt as pipeline
+
+    video, work, out = tmp_path / "clip.mp4", tmp_path / "work", tmp_path / "out"
+    work.mkdir()
+    out.mkdir()
+    source = work / "clip.ja.srt"
+    audio = work / "clip.wav"
+    output = out / "clip.zh-t.srt"
+    japanese = "1\n00:00:00,200 --> 00:00:01,100\n日本語\n".encode()
+    source.write_bytes(japanese)
+    audio.touch()
+    output.write_text(SRT_TWO_CUES, encoding="utf-8")
+    args = argparse.Namespace(bilingual=bilingual, output_japanese=True, colour_by_speaker=False,
+                              quality_report=False, no_copy_to_video_dir=not copy, target_language="zh-Hant",
+                              resume=False, cleanup_policy="final_only")
+    monkeypatch.setattr(pipeline, "build_bilingual_command", lambda *_: ["render"])
+    monkeypatch.setattr(pipeline, "run_stage_command", lambda *_: output.with_suffix(".ass").touch())
+    log = JobLog(work / "pipeline.log")
+    try:
+        pipeline.process_output_stages(args, video, output, work, audio, source, log,
+                                       EventWriter(), CancellationToken(), 1, 1, False)
+    finally:
+        log.close()
+    assert (out / "clip.ja.srt").read_bytes() == japanese
+    assert not source.exists() and not audio.exists()
+    sidecar = tmp_path / "clip.ja.srt"
+    assert sidecar.exists() is copy
+    if copy:
+        assert sidecar.read_bytes() == japanese
+        assert (tmp_path / ("clip.zh-t.ass" if bilingual else "clip.zh-t.srt")).is_file()
+
+
+def test_japanese_export_is_included_in_output_collision_checks(tmp_path):
+    from argparse import Namespace
+
+    job = VideoJob(1, tmp_path / "clip.mp4", tmp_path / "clip.ja.srt", tmp_path / "work", tmp_path / "work/clip.wav")
+    args = Namespace(output_japanese=True, no_copy_to_video_dir=True, event_log=tmp_path / "clip.ja.ja.srt")
+    with pytest.raises(SystemExit, match="event log.*output Japanese SRT"):
+        validate_job_paths([job], args)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("japanese", [SRT_TWO_CUES, ""])
+def test_japanese_only_skips_translation_and_resumes_after_cleanup(tmp_path, monkeypatch, staged, japanese):
+    import wave
+    import video_to_zh_srt as pipeline
+
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    work, out, event_log = tmp_path / "work", tmp_path / "out", tmp_path / "events"
+    args = ["pipeline", str(video), "--japanese-only", "--resume", "--cleanup-policy", "final_only",
+            "--work-dir", str(work), "--output-dir", str(out), "--event-log", str(event_log),
+            "--target-language", "zh-Hant", "--translator", "sugoi",
+            "--glossary", str(tmp_path / "missing.txt"), "--quality-report"]
+    if staged:
+        manifest = tmp_path / "queue.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "run_id": "test",
+                                        "tasks": [{"task_id": "clip", "video": str(video)}]}))
+        args[1:2] = ["--queue-manifest", str(manifest), "--reuse-translation-model"]
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(pipeline, "translate_backend", lambda *_: pytest.fail("Translation model required"))
+    monkeypatch.setattr(pipeline, "StagedTranslation", lambda *_: pytest.fail("Translation session started"))
+    monkeypatch.setattr(pipeline, "require_python_module", lambda *_: pytest.fail("OpenCC required"))
+    monkeypatch.setattr(pipeline, "require_file", lambda *_: None)
+    monkeypatch.setattr(pipeline.shutil, "which", lambda key: "ffmpeg" if key == "ffmpeg" else None)
+    stages = []
+
+    def extract(_video, audio, **_):
+        stages.append("extract")
+        with wave.open(str(audio), "wb") as handle:
+            handle.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            handle.writeframes(bytes(32000))
+        return True
+
+    def run_stage(stage, command, *_args, **_kwargs):
+        stages.append(stage)
+        if stage == "asr":
+            Path(command[3]).write_text(japanese, encoding="utf-8")
+            Path(command[command.index("--meta-output") + 1]).write_text("{}")
+        elif stage == "quality":
+            assert "--target-srt" not in command
+            Path(command[command.index("--output") + 1]).write_text("Japanese report")
+        else:
+            pytest.fail(f"Unexpected stage: {stage}")
+
+    monkeypatch.setattr(pipeline, "extract_audio", extract)
+    monkeypatch.setattr(pipeline, "run_stage_command", run_stage)
+    pipeline.main()
+    assert stages == ["extract", "asr", "quality"]
+    assert (out / "clip.ja.srt").read_text() == japanese
+    assert (tmp_path / "clip.ja.srt").is_file()
+    assert not list(work.rglob("*.wav")) and not list(work.rglob("*.srt"))
+    assert (work / "clip" / "clip.ja.quality.txt").is_file()
+    assert not list(out.glob("*.ass"))
+    events = [json.loads(line) for line in event_log.read_text().splitlines()]
+    completed = next(event for event in events if event["event"] == "job_completed")
+    assert completed["outputs"] == {"ja_srt": str(out / "clip.ja.srt")}
+    assert completed["no_japanese_cues"] is (not japanese)
+    stages.clear()
+    pipeline.main()
+    assert not stages
+    completed = next(event for event in map(json.loads, event_log.read_text().splitlines())
+                     if event["event"] == "job_completed")
+    assert completed["no_japanese_cues"] is (not japanese)
+
+
+def test_finished_job_key_ignores_queue_parent_pid_and_scopes_by_target_language(tmp_path):
+    import argparse
+
+    import video_to_zh_srt as pipeline
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    glossary = tmp_path / "terms.txt"
+    glossary.write_text("契約->约定\n", encoding="utf-8")
+    job = VideoJob(1, video, tmp_path / "clip.zh-s.srt", tmp_path / "work", tmp_path / "work" / "clip.wav")
+
+    base = dict(
+        asr="anime",
+        translator="galtransl",
+        target_language="zh-Hans",
+        bilingual=True,
+        colour_by_speaker=False,
+        glossary=glossary,
+        no_glossary=False,
+        queue_parent_pid=1001,
+        print_config=False,
+        continue_on_error=True,
+        resume=True,
+        extract_workers=1,
+    )
+    first = argparse.Namespace(**base)
+    restarted = argparse.Namespace(**{**base, "queue_parent_pid": 9999, "continue_on_error": False})
+    assert pipeline.finished_job_key(first, job) == pipeline.finished_job_key(restarted, job)
+
+    # Language-scoped checkpoint paths must not collide between zh-Hans and zh-Hant.
+    assert pipeline.finished_job_path(job, "zh-Hans") != pipeline.finished_job_path(job, "zh-Hant")
+
+
+def test_staged_translation_emits_stage_failed_not_completed_when_opencc_fails(tmp_path, monkeypatch):
+    import argparse
+
+    import video_to_zh_srt as pipeline
+
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    work = tmp_path / "work"
+    work.mkdir()
+    ja_srt = work / "clip.ja.srt"
+    ja_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n\n", encoding="utf-8")
+    output = tmp_path / "clip.zh-t.srt"
+    events_path = tmp_path / "events.jsonl"
+
+    def fake_run(command, *_args, **_kwargs):
+        if str(pipeline.OPENCC_SCRIPT) in command:
+            raise RuntimeError("opencc failed")
+        out_path = Path(command[command.index("--output") + 1])
+        out_path.write_text("1\n00:00:01,000 --> 00:00:02,000\n你好\n\n", encoding="utf-8")
+        pipeline.atomic_write_json(pipeline.translation_review_path(out_path), {"review_count": 0, "cues": []})
+
+    monkeypatch.setattr(pipeline, "run", fake_run)
+    args = argparse.Namespace(
+        translator="galtransl",
+        target_language="zh-Hant",
+        opencc_config="s2t",
+        resume=False,
+        glossary=None,
+        no_glossary=True,
+        context_size=None,
+        translate_batch_size=None,
+        display_wrap_max_chars=None,
+        lead_out_seconds=0.35,
+        min_display_seconds=1.1,
+        queue_manifest=tmp_path / "queue.json",
+    )
+    log = JobLog(work / "pipeline.log")
+    try:
+        with EventWriter(events_path) as events, pytest.raises(RuntimeError, match="opencc failed"):
+            pipeline.process_translation_stage(
+                args, video, output, work, ja_srt, log, events, CancellationToken(), 1, 1
+            )
+    finally:
+        log.close()
+
+    emitted = [json.loads(line)["event"] for line in events_path.read_text(encoding="utf-8").splitlines()]
+    assert "stage_failed" in emitted
+    assert "stage_completed" not in emitted
+
+
+def test_staged_asr_checks_whisperseg_cuda_before_segmenting_and_detects_model_change(tmp_path, monkeypatch):
+    import numpy as np
+    import transcribe_ja_srt_qwen as asr
+    from staged_asr import AsrSessionError, StagedAsr
+
+    audio_path = tmp_path / "clip.wav"
+    audio_path.touch()
+    out_path = tmp_path / "clip.ja.srt"
+    ws_model = tmp_path / "whisperseg.onnx"
+    ws_model.write_bytes(b"v1")
+
+    monkeypatch.setattr(asr, "load_full_audio", lambda _: (np.zeros(16000, dtype=np.float32), 16000))
+
+    # 1. CPU fallback on CUDA device must fail before running build_whisperseg_jobs.
+    class CpuFallbackVad:
+        actual_device = "unloaded"
+        check_cancelled = None
+
+        def ensure_loaded(self):
+            self.actual_device = "CPU"
+
+        def cleanup(self):
+            pass
+
+    monkeypatch.setattr(asr, "load_whisperseg", lambda _cfg: CpuFallbackVad())
+    monkeypatch.setattr(
+        asr,
+        "build_whisperseg_jobs",
+        lambda *_args, **_kwargs: pytest.fail("Should fail before running full-video VAD on CPU"),
+    )
+    session = StagedAsr(CancellationToken())
+    argv = [str(audio_path), str(out_path), "--text-backend", "anime", "--device", "cuda:0",
+            "--whisperseg-model", str(ws_model)]
+    with pytest.raises(AsrSessionError, match="could not initialize CUDA"):
+        session.prepare(1, argv, lambda _: None, identity={"id": 1}, resume=False)
+
+    # 2. On-disk model modification mid-queue raises AsrSessionError on next video.
+    class CudaVad:
+        actual_device = "GPU (CUDAExecutionProvider)"
+        check_cancelled = None
+
+        def ensure_loaded(self):
+            pass
+
+        def cleanup(self):
+            pass
+
+    monkeypatch.setattr(asr, "load_whisperseg", lambda _cfg: CudaVad())
+    monkeypatch.setattr(
+        asr,
+        "build_whisperseg_jobs",
+        lambda *_args, **_kwargs: [asr.ChunkJob(0.0, 1.0, 0.0, float("inf"))],
+    )
+    session2 = StagedAsr(CancellationToken())
+    session2.prepare(1, argv, lambda _: None, identity={"id": 1}, resume=False)
+    ws_model.write_bytes(b"v2-modified-weights")
+    with pytest.raises(AsrSessionError, match="model files changed"):
+        session2.prepare(2, argv, lambda _: None, identity={"id": 2}, resume=False)
+
+    # 3. Empty jobs produce valid strict JSON (no Infinity) and int split count.
+    session3 = StagedAsr(CancellationToken())
+    monkeypatch.setattr(asr, "build_whisperseg_jobs", lambda *_args, **_kwargs: [])
+    session3.prepare(1, argv, lambda _: None, identity={"id": 1}, resume=False)
+    session3.generate_anime(1, lambda _: None)
+    assert session3.text[1] == ([], 0, 0.0, None)
+    raw_checkpoint = out_path.with_suffix(".anime-text.json").read_text(encoding="utf-8")
+    assert "Infinity" not in raw_checkpoint
+
+
+def test_asr_provenance_expands_tilde_and_records_pre_inference_models_snapshot(tmp_path, monkeypatch):
+    import argparse
+
+    import video_to_zh_srt as pipeline
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    anime_dir = tmp_path / "custom-anime"
+    anime_dir.mkdir()
+    weights = anime_dir / "model.safetensors"
+    weights.write_bytes(b"v1-weights")
+    ws_model = tmp_path / "whisperseg.onnx"
+    ws_model.write_bytes(b"ws-v1")
+    aligner_dir = tmp_path / "aligner"
+    aligner_dir.mkdir()
+    (aligner_dir / "model.safetensors").write_bytes(b"al-v1")
+    monkeypatch.setattr(pipeline, "QWEN_ALIGNER_MODEL", aligner_dir)
+
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(b"audio")
+    ja_srt = tmp_path / "clip.ja.srt"
+    ja_meta = ja_srt.with_suffix(".srt.meta.json")
+    manifest = asr_manifest_path(ja_srt)
+
+    args = argparse.Namespace(
+        asr="anime",
+        resume=False,
+        language="ja",
+        min_cue_seconds=0.3,
+        anime_text_model="~/custom-anime",
+        anime_whisperseg_model=str(ws_model),
+    )
+
+    def fake_stage(stage, *_args, **_kwargs):
+        assert stage == "asr"
+        # Simulate external model weight replacement mid-inference.
+        weights.write_bytes(b"v2-replaced-during-inference")
+        ja_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n\n", encoding="utf-8")
+        ja_meta.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(pipeline, "run_stage_command", fake_stage)
+    log = JobLog(tmp_path / "pipeline.log")
+    try:
+        pipeline.process_asr_stage(args, video, audio, ja_srt, log, EventWriter(), CancellationToken(), 1, 1)
+    finally:
+        log.close()
+
+    # Manifest must record the pre-inference v1 weights, so matching against on-disk v2 returns False.
+    assert manifest.is_file()
+    assert not asr_provenance_matches(manifest, args, audio, ja_srt, ja_meta)
+
+
+def test_staged_translation_defers_stage_completed_until_after_wrapping(tmp_path, monkeypatch):
+    import argparse
+
+    import video_to_zh_srt as pipeline
+
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    work = tmp_path / "work"
+    work.mkdir()
+    ja_srt = work / "clip.ja.srt"
+    ja_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n\n", encoding="utf-8")
+    output = tmp_path / "clip.zh-s.srt"
+    events_path = tmp_path / "events.jsonl"
+
+    def fake_run(command, *_args, **_kwargs):
+        out_path = Path(command[command.index("--output") + 1])
+        out_path.write_text("1\n00:00:01,000 --> 00:00:02,000\n你好\n\n", encoding="utf-8")
+        pipeline.atomic_write_json(pipeline.translation_review_path(out_path), {"review_count": 0, "cues": []})
+
+    monkeypatch.setattr(pipeline, "run", fake_run)
+    monkeypatch.setattr(
+        pipeline,
+        "wrap_srt_display_file",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("wrap failed")),
+    )
+    args = argparse.Namespace(
+        translator="galtransl",
+        target_language="zh-Hans",
+        opencc_config="s2t",
+        resume=False,
+        glossary=None,
+        no_glossary=True,
+        context_size=None,
+        translate_batch_size=None,
+        display_wrap_max_chars=None,
+        lead_out_seconds=0.35,
+        min_display_seconds=1.1,
+        queue_manifest=tmp_path / "queue.json",
+    )
+    log = JobLog(work / "pipeline.log")
+    try:
+        with EventWriter(events_path) as events, pytest.raises(OSError, match="wrap failed"):
+            pipeline.process_translation_stage(
+                args, video, output, work, ja_srt, log, events, CancellationToken(), 1, 1
+            )
+    finally:
+        log.close()
+
+    emitted = [json.loads(line)["event"] for line in events_path.read_text(encoding="utf-8").splitlines()]
+    assert "stage_failed" in emitted
+    assert "stage_completed" not in emitted
+
+
+def test_quality_report_path_is_scoped_by_target_language(tmp_path):
+    import video_to_zh_srt as pipeline
+
+    zh_s = pipeline.quality_report_path(tmp_path, "clip", "zh-Hans")
+    zh_t = pipeline.quality_report_path(tmp_path, "clip", "zh-Hant")
+    en = pipeline.quality_report_path(tmp_path, "clip", "en")
+    assert zh_s == tmp_path / "clip.quality.txt"
+    assert zh_t == tmp_path / "clip.zh-Hant.quality.txt"
+    assert en == tmp_path / "clip.en.quality.txt"
+    assert len({zh_s, zh_t, en}) == 3
+
+
+def test_finished_job_key_reuses_verified_asr_manifest_models_after_asr_cache_hit(tmp_path, monkeypatch):
+    import wave
+
+    import video_to_zh_srt as pipeline
+
+    anime_dir = tmp_path / "anime-model"
+    anime_dir.mkdir()
+    weights = anime_dir / "model.safetensors"
+    weights.write_bytes(b"asr-v1")
+    ws_model = tmp_path / "whisperseg.onnx"
+    ws_model.write_bytes(b"ws-v1")
+    aligner_dir = tmp_path / "aligner"
+    aligner_dir.mkdir()
+    (aligner_dir / "model.safetensors").write_bytes(b"aligner-v1")
+    gal_model = tmp_path / "galtransl.gguf"
+    gal_model.write_bytes(b"gal-v1")
+    monkeypatch.setattr(pipeline, "QWEN_ALIGNER_MODEL", aligner_dir)
+    monkeypatch.setattr(pipeline, "GALTRANSL_MODEL", gal_model)
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video-bytes")
+    work_dir = tmp_path / "work"
+    job_dir = work_dir / "clip"
+    job_dir.mkdir(parents=True)
+    out_dir = tmp_path / "out"
+    manifest_file = tmp_path / "queue.json"
+    pipeline.atomic_write_json(manifest_file, {
+        "schema_version": 1, "run_id": "run-cache",
+        "tasks": [{"task_id": "t1", "video": str(video)}],
+    })
+
+    audio = job_dir / "clip.wav"
+    with wave.open(str(audio), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(b"\x00\x00")
+    pipeline.write_audio_provenance(pipeline.audio_manifest_path(audio), video, audio)
+
+    ja_srt = job_dir / "clip.ja.srt"
+    ja_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n\n", encoding="utf-8")
+    ja_meta = ja_srt.with_suffix(".srt.meta.json")
+    ja_meta.write_text("{}", encoding="utf-8")
+
+    # Seed a valid ASR manifest tied to asr-v1.
+    seed_args = pipeline.argparse.Namespace(
+        asr="anime", language="ja", min_cue_seconds=0.3,
+        anime_text_model=str(anime_dir), anime_whisperseg_model=str(ws_model),
+    )
+    pipeline.write_asr_provenance(asr_manifest_path(ja_srt), seed_args, audio, ja_srt, ja_meta)
+
+    monkeypatch.setattr(pipeline, "require_file", lambda *_: None)
+    monkeypatch.setattr(pipeline.shutil, "which", lambda _: "ffmpeg")
+    monkeypatch.setattr(pipeline, "wrap_srt_display_file", lambda *_: 0)
+
+    def fake_run(command, *_args, **_kwargs):
+        # Replace ASR weights on disk during translation (after ASR cache hit, before finished.json is written).
+        weights.write_bytes(b"asr-v2-replaced-after-asr-hit")
+        out_path = Path(command[command.index("--output") + 1])
+        out_path.write_text("1\n00:00:01,000 --> 00:00:02,000\n你好\n\n", encoding="utf-8")
+        pipeline.atomic_write_json(pipeline.translation_review_path(out_path), {"review_count": 0, "cues": []})
+
+    monkeypatch.setattr(pipeline, "run", fake_run)
+    argv = [
+        "pipeline", "--queue-manifest", str(manifest_file),
+        "--work-dir", str(work_dir), "--output-dir", str(out_dir),
+        "--anime-text-model", str(anime_dir), "--anime-whisperseg-model", str(ws_model),
+        "--no-bilingual", "--no-copy-to-video-dir", "--no-glossary",
+        "--resume", "--reuse-asr-models",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    pipeline.main()
+
+    finished = pipeline.read_json_object(job_dir / "clip.zh-Hans.finished.json")
+    assert finished is not None
+    # finished.json must record asr-v1 (the verified ASR manifest model), NOT the new asr-v2 on disk!
+    recorded_anime = finished["key"]["models"][1]
+    assert recorded_anime != pipeline.model_identity(anime_dir)
+
+
+def test_raw_translation_resume_defers_stage_skipped_until_after_wrapping(tmp_path, monkeypatch):
+    import argparse
+
+    import video_to_zh_srt as pipeline
+
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    work = tmp_path / "work"
+    work.mkdir()
+    ja_srt = work / "clip.ja.srt"
+    ja_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n\n", encoding="utf-8")
+    output = tmp_path / "clip.zh-s.srt"
+    events_path = tmp_path / "events.jsonl"
+
+    args = argparse.Namespace(
+        translator="galtransl",
+        target_language="zh-Hans",
+        opencc_config="s2t",
+        resume=True,
+        glossary=None,
+        no_glossary=True,
+        context_size=None,
+        translate_batch_size=None,
+        display_wrap_max_chars=20,
+        lead_out_seconds=0.35,
+        min_display_seconds=1.1,
+        queue_manifest=tmp_path / "queue.json",
+    )
+
+    # Seed verified raw translation checkpoint matching raw_identity.
+    raw_path = work / "clip.zh-Hans.raw.srt"
+    raw_review = pipeline.translation_review_path(raw_path)
+    raw_manifest = raw_path.with_suffix(".json")
+    raw_path.write_text("1\n00:00:01,000 --> 00:00:02,000\n你好\n\n", encoding="utf-8")
+    pipeline.atomic_write_json(raw_review, {"review_count": 0, "cues": []})
+    raw_identity = pipeline.translation_provenance(args, ja_srt)
+    raw_identity.pop("display_wrap_max_chars", None)
+    raw_identity.pop("opencc_config", None)
+    pipeline.atomic_write_json(raw_manifest, {
+        "key": raw_identity,
+        "srt": pipeline.hashed_output_identity(raw_path),
+        "review": pipeline.hashed_output_identity(raw_review),
+        "terms": None,
+        "clean": True,
+    })
+
+    monkeypatch.setattr(
+        pipeline,
+        "wrap_srt_display_file",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("wrap failed on raw resume")),
+    )
+    log = JobLog(work / "pipeline.log")
+    try:
+        with EventWriter(events_path) as events, pytest.raises(OSError, match="wrap failed on raw resume"):
+            pipeline.process_translation_stage(
+                args, video, output, work, ja_srt, log, events, CancellationToken(), 1, 1
+            )
+    finally:
+        log.close()
+
+    emitted = [json.loads(line)["event"] for line in events_path.read_text(encoding="utf-8").splitlines()]
+    assert "stage_failed" in emitted
+    assert "stage_skipped" not in emitted

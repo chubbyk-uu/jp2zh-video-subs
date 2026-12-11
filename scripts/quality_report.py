@@ -13,6 +13,7 @@ from pathlib import Path
 
 from cli_config import add_dataclass_arguments, config_from_namespace
 from evaluation_core import compare_subtitles, full_span_gaps, load_subtitles
+from atomic_io import atomic_write_text
 from path_locks import path_locks
 from pipeline_configs import (
     DEFAULT_WHISPERSEG_MODEL,
@@ -603,6 +604,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Append one JSON line of key metrics to this file (history across runs/videos)",
     )
+    parser.add_argument("--metrics-key", help=argparse.SUPPRESS)
     parser.add_argument(
         "--metrics-label",
         default="",
@@ -622,7 +624,7 @@ def main() -> None:
     report = build_report(args, metrics)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(report + "\n", encoding="utf-8")
+        atomic_write_text(args.output, report + "\n")
     print(report)
     if args.metrics_jsonl:
         label = args.metrics_label or re.sub(r"\.ja$", "", args.ja_srt.stem)
@@ -633,9 +635,25 @@ def main() -> None:
         }
         metrics_path = args.metrics_jsonl.resolve()
         metrics_path.parent.mkdir(parents=True, exist_ok=True)
-        with path_locks([metrics_path], namespace="metrics", blocking=True), metrics_path.open("a", encoding="utf-8") as file:
-            file.write(json.dumps(record, ensure_ascii=False) + "\n")
-        print(f"Metrics appended: {args.metrics_jsonl}")
+        if args.metrics_key:
+            record["run_key"] = args.metrics_key
+        with path_locks([metrics_path], namespace="metrics", blocking=True):
+            previous = metrics_path.read_text(encoding="utf-8") if args.metrics_key and metrics_path.exists() else ""
+            if args.metrics_key:
+                for line in previous.splitlines():
+                    try:
+                        candidate = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(candidate, dict) and candidate.get("run_key") == args.metrics_key:
+                        break
+                else:
+                    delimiter = "\n" if previous and not previous.endswith("\n") else ""
+                    atomic_write_text(metrics_path, previous + delimiter + json.dumps(record, ensure_ascii=False) + "\n")
+            else:
+                with metrics_path.open("a", encoding="utf-8") as file:
+                    file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        print(f"Metrics recorded: {args.metrics_jsonl}")
 
 
 if __name__ == "__main__":

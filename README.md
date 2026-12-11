@@ -2,7 +2,7 @@
 
 中文说明 | [English](README-EN.md)
 
-这个项目用于从本地日语视频生成简体中文、繁体中文或实验性英文 SRT，并默认生成“译文在上、日文在下”的双语 ASS。下载好模型后，推理过程全部在本地完成。
+这个项目用于从本地日语视频生成简体中文、繁体中文或实验性英文 SRT，并默认生成“译文在上、日文在下”的双语 ASS。也可以只生成日文 SRT，跳过翻译。下载好模型后，推理过程全部在本地完成。
 
 Windows 用户建议直接使用
 [最新绿色版](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest)。
@@ -10,9 +10,9 @@ Windows 用户建议直接使用
 `INSTALL-CN.txt` 操作，可直接在 GUI 中安装模型，也可使用程序根目录下可迁移的
 `hf.cmd` 手动下载。CLI 仍是完整支持的源码安装与高级用法入口。
 
-![Windows v0.1.3 简体中文界面，展示示例任务的复核提示、等待和源视频暂不可用状态](docs/images/gui-zh-cn.png)
+![Windows 开发版简体中文界面，选用 8 GiB 显存档位、按阶段处理整队列，并同时保存日文 SRT](docs/images/gui-zh-cn.png)
 
-截图来自 v0.1.3 的 Windows 主界面，使用演示任务和 `outputs`、`work` 示例目录。操作步骤见[桌面 GUI](#桌面-gui)。
+截图来自当前 Windows 开发版，使用演示任务和 `outputs`、`work` 示例目录。绿色版可用功能以该版本的发布说明为准。操作步骤见[桌面 GUI](#桌面-gui)。
 
 项目提供两套识别后端，用 `--asr` 选择：
 
@@ -41,9 +41,11 @@ Windows 用户建议直接使用
 4. 默认生成双语 ASS（译文在上、日文在下），并复制到输入视频同目录。
 5. 调参/测试时可加 `--quality-report` 输出按目标语言检查的质量报告。
 
-默认的 anime 后端采用 WJ-style 识别框架（semantic scene + WhisperSeg 短语音 frame + `litagin/anime-whisper` 文本 + forced alignment，并在局部/整段坍缩时回退 VAD）；`--asr qwen` 是更干净的文本/时间轴对比线。两条线各自怎么工作、字幕怎么切分详见 [docs/BACKENDS.md](docs/BACKENDS.md)。翻译阶段是独立进程，识别模型和翻译模型不会同时占用显存。所有生成的 SRT 都会排序并消除时间重叠，字幕不会互相重叠或乱序。
+只需日文字幕时，加 `--japanese-only`。需要翻译且想保留一份日文 SRT 时，加 `--output-japanese`。
 
-批量处理时，视频按文件大小从小到大处理，并且每个视频的音频（第 1 步）会由后台线程提前一个抽取。抽音频是 CPU/IO 密集、识别和翻译是 GPU 密集，所以“当前视频在 GPU 上跑的同时，提前抽下一个视频的音频”能把提取藏进 GPU 时间里，而不是卡在它前面。提取始终保持单路串行读取，以降低机械盘随机 IO 压力；同一块机械盘上不建议同时跑多个流水线。
+默认的 anime 后端采用 WJ-style 识别框架（semantic scene + WhisperSeg 短语音 frame + `litagin/anime-whisper` 文本 + forced alignment，并在局部/整段坍缩时回退 VAD）。`--asr qwen` 可用于对比听写文本和时轴。流水线先释放识别模型，再加载翻译模型。生成的 SRT 会排序并消除时间重叠。[识别后端说明](docs/BACKENDS.md)
+
+CLI 直接处理视频目录时，按文件大小从小到大处理，并在后台单路预提取下一部视频的音频。桌面 GUI 按队列顺序处理，可选择逐个视频完成或按阶段处理整队列。
 
 项目不依赖在线 API。模型文件不包含在仓库里，也不建议提交到 Git。
 
@@ -97,7 +99,7 @@ Windows 用户建议直接使用
 
 推荐硬件：
 
-- GPU：建议 NVIDIA GPU，显存 12 GB 左右即可。默认 anime 后端依次加载 anime-whisper 和 forced aligner，并使用 WhisperSeg；Qwen 对比线（1.7B 识别 + 0.6B 对齐）在默认 `--qwen-batch-size 24` 下峰值约 11.5 GB，遇到显存不足把它降到 `16`。翻译是独立进程，不会叠加在识别之上。
+- GPU：建议使用 12 GiB 或以上的 NVIDIA GPU，可选择所有兼容模型。10、8、6 GiB 档位支持默认 Anime + GalTransl，以及仅用 Anime 生成日文 SRT。8 GiB 档缩小翻译缓冲，6 GiB 档降低 ASR 批量并让 CPU 分担部分翻译推理。启动和加载模型前都会检查剩余显存。[档位及显存要求](docs/USAGE.md#桌面-gui)
 - CPU：建议 8 核以上。
 - 内存：建议 16 GB 以上，32 GB 更稳。
 - 磁盘：至少预留 20 GB，用于模型和生成文件。
@@ -325,14 +327,15 @@ python scripts/video_to_zh_srt.py "/mnt/<drive>/<path-to-videos>"
 1. 从[最新绿色版](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest)下载全部 `jp2zh-video-subs-windows-x64-cuda-program.7z.*` 分卷。
 2. 把所有分卷放在同一目录，用 7-Zip 或 NanaZip 从 `.7z.001` 开始解压。
 3. 双击解压目录里的 `jp2zh-subtitle-tool.exe`。
-4. 在“管理模型…”中点击“选择当前配置所需模型”，选好下载来源，再点“下载所选”。用 `hf.cmd` 手动安装的步骤见 Release 附带的 `INSTALL-CN.txt`。
+4. 先选识别模型和字幕语言，再在“管理模型…”中点击“选择当前配置所需模型”，选好下载来源，点“下载所选”。用 `hf.cmd` 手动安装的步骤见 Release 附带的 `INSTALL-CN.txt`。
 
 升级时，把程序解压到新目录，再将旧版的 `models` 目录复制过去。旧目录里需要保留的输出和工作文件可单独备份。
 程序包内置 Python、FFmpeg 和 CUDA 运行库，需要可用的 NVIDIA 驱动。首次启动会列出缺少的模型。手动更改模型文件后，可点击“刷新”重新检测设备。
 
 ### 任务队列与报告
 
-- 拖入视频或文件夹，选择识别模型、字幕语言和翻译模型，再点击“开始处理”。任务逐个运行，可在界面查看进度和日志。
+- 拖入视频或文件夹，选择识别模型和字幕语言，再点击“开始处理”。选“仅日文 SRT”会跳过翻译，模型管理器也只选识别所需模型。要在译文或双语 ASS 之外另存日文，勾选“同时保存日文 SRT”。
+- “逐个视频完成”是默认方式，优先拿到第一部成品。“按阶段处理整队列”先抽取全部音频，再依次完成听写和翻译，复用各阶段的模型。音频默认 1 路提取，可在按阶段模式中选择 2 路。显存不足暂停后，释放显存或调整档位，再点“继续未完成任务”。程序会校验并复用已完成阶段。[处理顺序与恢复说明](docs/STAGED_QUEUE_PLAN.md)
 - 重启后会恢复未完成的任务。源视频所在的磁盘暂时离线时，任务仍留在列表中，其余可用任务可以继续。恢复磁盘连接后再次点击“开始处理”。失败或取消的任务可先点“重试失败项”。
 - 完成任务后，双击任务行，或右键选择“查看复核 / 术语报告…”，即可打开可用报告。带复核提示的任务会显示需要检查的字幕条数。
 - 可在“高级字幕与翻译设置…”中选择繁体 OpenCC 方案或加载外部术语表。
@@ -380,6 +383,7 @@ ASS 里的日文只按字幕序号对齐贡献文本。
 - [docs/BACKENDS.md](docs/BACKENDS.md) — 识别后端及中英翻译后端逐项对比、工作方式、选型建议。
 - [docs/USAGE.md](docs/USAGE.md) — 配置文件、完整默认行为、所有常用参数、单步运行、CUDA 验证、常见问题排障。
 - [docs/GUI_TEST_PLAN.md](docs/GUI_TEST_PLAN.md) — GUI 可执行测试矩阵、Windows 绿色版验收用例，以及运行/缺陷记录模板。
+- [docs/STAGED_QUEUE_PLAN.md](docs/STAGED_QUEUE_PLAN.md) — 按阶段处理队列的实施计划与进度，含模型复用、并行抽取和故障恢复。
 - [docs/MODEL_EVALUATION_PLAN.md](docs/MODEL_EVALUATION_PLAN.md) — 已结束的质量评估与模型对照计划；保留实施范围，Windows 未验证。
 - [docs/MODEL_EVALUATION_PROGRESS_20260928.md](docs/MODEL_EVALUATION_PROGRESS_20260928.md) — 首轮 10 段试样实施结果、候选模型对照及结论边界；不作为全片准确率排名。
 - [docs/MODEL_EVALUATION_EXPANSION_20260928.md](docs/MODEL_EVALUATION_EXPANSION_20260928.md) — 困难对白扩展首批：锁定分组、选样证据、弃用原因与测试限制。

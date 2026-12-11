@@ -3,8 +3,8 @@
 [中文说明](README.md) | English
 
 This project generates Simplified Chinese, Traditional Chinese, or experimental English SRT subtitles
-from local Japanese video files and writes a target-language/Japanese bilingual ASS by
-default. Inference runs fully offline after the required models are downloaded.
+from local Japanese video files and writes a bilingual ASS by default. It can also generate a
+Japanese SRT without translation. Inference runs fully offline after the required models are downloaded.
 
 Windows users can start with the portable desktop GUI in the
 [latest release](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest).
@@ -13,10 +13,10 @@ It bundles the application runtime and FFmpeg, but not third-party model weights
 or manually with the relocatable root-level `hf.cmd`. The command-line workflow remains fully
 supported for source installations and advanced use.
 
-![Windows v0.1.3 GUI in English, showing demo jobs that need review, are waiting, or have an unavailable source](docs/images/gui-en.png)
+![Windows development GUI in English with Japanese SRT only selected at the 6 GiB GPU memory profile](docs/images/gui-en.png)
 
-The v0.1.3 Windows screenshot uses demo jobs and example folders (`outputs` and `work`).
-See [Desktop GUI](#desktop-gui) for instructions.
+The Windows development build shown here uses demo jobs and example folders (`outputs` and
+`work`). Check the release notes for features available in each download. [Desktop GUI instructions](#desktop-gui)
 
 It ships two transcription backends, selectable with `--asr`:
 
@@ -48,14 +48,18 @@ The one-command pipeline performs these steps:
 4. Generate a bilingual ASS by default (translated text on top, Japanese below) and copy it next to the input video.
 5. Optionally write a target-aware quality report for coverage, possible missed speech, duplicate-looking lines, and source-script residue when `--quality-report` is set.
 
-The default anime backend runs WJ-style ASR framing (semantic scene boundaries, WhisperSeg
-grouped frames, anime-whisper text, and forced alignment with local/whole-frame VAD fallback); `--asr qwen` is the cleaner
-text/timing comparison line. How each line works and how cues are shaped is detailed in
-[docs/BACKENDS.md](docs/BACKENDS.md). The translation step runs in its own process so the
-ASR and translation models never share VRAM. All generated SRTs are sorted and
-de-overlapped so cues never overlap or go out of order.
+Use `--japanese-only` to produce only a Japanese SRT, or `--output-japanese` to save one
+alongside translated output.
 
-In batch mode, videos are processed smallest first, and each video's audio (step 1) is extracted one step ahead in a background thread. Audio extraction is CPU/IO bound while recognition and translation are GPU bound, so extracting the next video while the current one is on the GPU hides extraction behind the GPU work instead of blocking on it. Extraction stays a single serial read stream to reduce random IO pressure on HDDs; avoid running multiple pipeline instances against the same mechanical disk.
+The default anime backend runs WJ-style ASR framing with semantic scene boundaries,
+WhisperSeg frames, anime-whisper text, and forced alignment with local or whole-frame VAD
+fallback. Use `--asr qwen` to compare transcription text and timing. The pipeline releases
+ASR models before loading the translator. It sorts SRT cues and resolves time overlaps.
+[ASR backend details](docs/BACKENDS.md)
+
+When the CLI processes a video directory directly, it runs the smallest videos first and
+extracts the next video's audio in a single background worker. The GUI follows the task
+list order and can finish each video or process the queue by stage.
 
 No online API is required for inference. Model files are not included in this repository and should not be committed.
 
@@ -109,11 +113,11 @@ Verified environment:
 
 Recommended hardware:
 
-- GPU: NVIDIA GPU with around 12 GB VRAM is a comfortable target. The default anime
-  backend loads anime-whisper and the forced aligner sequentially, plus WhisperSeg; Qwen comparison mode (1.7B ASR + 0.6B
-  aligner) peaks near 11.5 GB at the default `--qwen-batch-size 24`, so lower it to `16`
-  if you hit out-of-memory. Translation runs in a separate process, so it does not stack
-  on top of ASR.
+- GPU: An NVIDIA GPU with 12 GiB or more gives access to all compatible models. The 10, 8,
+  and 6 GiB profiles support Anime + GalTransl and Japanese-only Anime transcription.
+  The 8 GiB profile reduces translation buffers. The 6 GiB profile reduces the ASR batch
+  size and moves part of translation to the CPU. The app checks available VRAM before
+  starting and before loading models. [Profile settings and memory requirements](docs/USAGE.md#桌面-gui)
 - CPU: 8 cores or more.
 - RAM: 16 GB minimum, 32 GB recommended.
 - Disk: at least 20 GB free for the default models and outputs.
@@ -355,7 +359,7 @@ per-script usage, the CUDA check, and troubleshooting, see [docs/USAGE.md](docs/
    [latest release](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest).
 2. Put all volumes in one directory and extract from `.7z.001` with 7-Zip or NanaZip.
 3. Double-click `jp2zh-subtitle-tool.exe` in the extracted folder.
-4. Open **Manage models…**, click **Select current configuration**, choose a download source, and click **Download selected**.
+4. Choose the ASR model and subtitle language. Open **Manage models…**, click **Select current configuration**, choose a download source, and click **Download selected**.
    For manual setup with `hf.cmd`, see `INSTALL-EN.txt` on the release page.
 
 When upgrading, extract to a new folder and copy your existing `models` folder into it. Back up any outputs or work files you want to keep.
@@ -364,8 +368,15 @@ On first launch, the app lists missing models. After changing model files manual
 
 ### Task queue and reports
 
-- Drop in videos or folders, choose the ASR model, subtitle language, and translator, then click **Start**.
-  Jobs run one at a time, with progress and logs in the GUI.
+- Drop in videos or folders, choose the ASR model and subtitle language, then click **Start**.
+  Choose **Japanese SRT only** to skip translation and install only the ASR models. Choose
+  **Also save Japanese SRT** to save Japanese subtitles alongside translated output.
+- **Finish each video** is the default and delivers each result as it finishes.
+  **Process queue by stage** extracts audio for the whole queue, then transcribes and
+  translates, reusing models within each stage. Audio extraction uses one worker by
+  default, with a two-worker option in staged mode. If a job pauses for GPU memory,
+  free some VRAM or select a suitable profile, then click **Continue unfinished tasks**
+  to reuse verified work. [Queue benchmarks and recovery details](docs/STAGED_QUEUE_PLAN.md)
 - Unfinished jobs return when you reopen the app. If a source drive is temporarily offline, those jobs stay in the queue and available jobs can continue.
   Reconnect the drive and click **Start** again. For failed or cancelled jobs, click **Retry failed** first.
 - Double-click a completed job, or right-click and select **View review / terms report…**, to open the available reports. The job status shows how many cues need review.
@@ -428,6 +439,7 @@ The detailed reference docs are maintained in Chinese only:
 - [docs/BACKENDS.md](docs/BACKENDS.md) — ASR and Chinese/English translation backend comparisons, how each line works, and when to prefer which.
 - [docs/USAGE.md](docs/USAGE.md) — config files, full default behavior, all common options, step-by-step per-script usage, the CUDA check, and troubleshooting.
 - [docs/GUI_TEST_PLAN.md](docs/GUI_TEST_PLAN.md) — executable GUI test matrix, Windows portable acceptance cases, and run/defect record templates (Chinese).
+- [docs/STAGED_QUEUE_PLAN.md](docs/STAGED_QUEUE_PLAN.md) — staged queue design, Windows benchmarks, and failure recovery (Chinese).
 - [docs/MODEL_EVALUATION_PLAN.md](docs/MODEL_EVALUATION_PLAN.md) — closed evaluation and model-comparison plan; historical scope retained, Windows validation not performed (Chinese).
 - [docs/MODEL_EVALUATION_PROGRESS_20260928.md](docs/MODEL_EVALUATION_PROGRESS_20260928.md) — first 10-clip pilot, candidate comparisons, and evidence limits; not a full-video accuracy ranking (Chinese).
 - [docs/MODEL_EVALUATION_EXPANSION_20260928.md](docs/MODEL_EVALUATION_EXPANSION_20260928.md) — initial difficult-dialogue expansion: locked groups, selection evidence, exclusions, and test limits (Chinese).

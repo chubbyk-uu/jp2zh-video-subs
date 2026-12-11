@@ -7,8 +7,9 @@ import json
 import os
 import re
 import sys
+from dataclasses import replace
 
-from PySide6.QtCore import QCoreApplication, QPoint, QProcess, QSettings, Qt, QUrl
+from PySide6.QtCore import QCoreApplication, QPoint, QProcess, QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QColor, QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QGuiApplication, QPainter
 from PySide6.QtWidgets import (
     QApplication,
@@ -49,10 +50,15 @@ from app_version import APP_BUILD, APP_VERSION
 from portable_runtime import portable_config_path, rebase_portable_path
 from model_catalog import MODEL_SPEC_BY_KEY, ModelInstallState, required_model_keys
 from target_languages import (
+    DEFAULT_TRANSLATOR_BY_TARGET,
     DEFAULT_BATCH_SIZE_BY_TRANSLATOR,
     DEFAULT_OPENCC_CONFIG,
     DEFAULT_WRAP_CHARS_BY_TARGET,
     OPENCC_CONFIGS,
+)
+from vram_profiles import (
+    DEFAULT_VRAM_PROFILE, MIB, VRAM_PROFILES, minimum_free_mib,
+    profile_fits_capacity, profile_supports_models,
 )
 from .controller import PipelineController
 from .i18n import LanguageManager
@@ -94,6 +100,8 @@ def format_device_status(data: dict[str, object]) -> tuple[str, str]:
     ]
     gpu_name = str(data.get("gpu_name") or "CUDA GPU")
     display_gpu_name = gpu_name.removeprefix("NVIDIA GeForce ")
+    if data.get("memory_only") and torch_cuda:
+        return QCoreApplication.translate("DeviceStatus", "Device: CUDA · {gpu}").format(gpu=display_gpu_name), "#18864b"
     if torch_cuda and onnx_cuda and llama_cuda:
         return QCoreApplication.translate("DeviceStatus", "Device: CUDA · {gpu} (ASR ✓ / VAD ✓ / Translation ✓)").format(gpu=display_gpu_name), "#18864b"
     if torch_cuda:
@@ -116,6 +124,8 @@ def format_device_tooltip(data: dict[str, object]) -> str:
     if not gpu_name:
         gpu_name = QCoreApplication.translate("DeviceStatus", "Not detected")
     gpu_line = QCoreApplication.translate("DeviceStatus", "GPU: {gpu}").format(gpu=gpu_name)
+    if data.get("memory_only"):
+        return gpu_line
     states_line = QCoreApplication.translate(
         "DeviceStatus",
         "ASR: {asr} · VAD: {vad} · Translation: {translation}",
@@ -645,6 +655,13 @@ class MainWindow(QMainWindow):
         self._close_when_finished = False
         self._device_probe = QProcess(self)
         self._device_probe_refresh_pending = False
+        self._memory_probe_only = False
+        self._start_after_probe = False
+        self._continue_gpu_after_probe = False
+        self._probe_timeout = QTimer(self)
+        self._probe_timeout.setSingleShot(True)
+        self._probe_timeout.timeout.connect(self._device_probe.kill)
+        self._auto_vram_profile = True
         self._last_device_data: dict[str, object] | None = None
         self._device_probe_state = "idle"
         self._log_splitter_initialised = False
@@ -742,6 +759,7 @@ class MainWindow(QMainWindow):
         self.target_language_combo.setMinimumWidth(150)
         for language in TargetLanguage:
             self.target_language_combo.addItem("", language.value)
+        self.target_language_combo.addItem("", "ja")
         self.cleanup_combo = QComboBox()
         for policy in CleanupPolicy:
             self.cleanup_combo.addItem("", policy.value)
@@ -811,15 +829,15 @@ class MainWindow(QMainWindow):
         common_layout.setVerticalSpacing(2)
         self.recursive_check = QCheckBox()
         self.bilingual_check = QCheckBox()
+        self.japanese_check = QCheckBox()
         self.quality_check = QCheckBox()
         self.resume_check = QCheckBox()
         self.copy_check = QCheckBox()
         self.speaker_check = QCheckBox()
-        self.asr_batch_combo = QComboBox()
-        self.asr_batch_combo.setMinimumWidth(195)
-        self.asr_batch_combo.setMaximumWidth(210)
-        for value in (24, 16, 8, 4):
-            self.asr_batch_combo.addItem("", value)
+        self.vram_combo = QComboBox()
+        self.vram_combo.setMinimumWidth(150)
+        for value in VRAM_PROFILES:
+            self.vram_combo.addItem("", value)
         self.advanced_dialog = AdvancedSettingsDialog(self)
         self.context_spin = self.advanced_dialog.context_spin
         self.batch_spin = self.advanced_dialog.batch_spin
@@ -841,18 +859,37 @@ class MainWindow(QMainWindow):
         common_layout.addWidget(self.resume_check, 1, 0)
         common_layout.addWidget(self.copy_check, 1, 1)
         common_layout.addWidget(self.speaker_check, 1, 2)
+        common_layout.addWidget(self.japanese_check, 2, 0)
         performance_row = QHBoxLayout()
-        self.asr_batch_label = QLabel()
-        performance_row.addWidget(self.asr_batch_label)
-        performance_row.addWidget(self.asr_batch_combo)
-        self.batch_note = QLabel()
-        self.batch_note.setStyleSheet("color: #666;")
-        performance_row.addWidget(self.batch_note)
-        performance_row.addStretch(1)
-        common_layout.addLayout(performance_row, 2, 0, 1, 3)
+        self.vram_label = QLabel()
+        performance_row.addWidget(self.vram_label)
+        performance_row.addWidget(self.vram_combo)
+        performance_row.addSpacing(8)
+        self.vram_note = QLabel()
+        self.vram_note.setMinimumWidth(0)
+        self.vram_note.setWordWrap(True)
+        performance_row.addWidget(self.vram_note, 1)
+        common_layout.addLayout(performance_row, 2, 1, 1, 2)
 
+        queue_row = QHBoxLayout()
+        self.queue_mode_label = QLabel()
+        self.queue_mode_combo = QComboBox()
+        self.queue_mode_combo.addItem("", "video")
+        self.queue_mode_combo.addItem("", "staged")
+        self.extraction_combo = QComboBox()
+        self.extraction_combo.addItem("", 1)
+        self.extraction_combo.addItem("", 2)
+        self.extraction_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.extraction_combo.setEnabled(False)
+        self.queue_mode_combo.currentIndexChanged.connect(
+            lambda: self.extraction_combo.setEnabled(self.queue_mode_combo.currentData() == "staged")
+        )
+        queue_row.addWidget(self.queue_mode_label)
+        queue_row.addWidget(self.queue_mode_combo, 1)
+        queue_row.addWidget(self.extraction_combo)
         self.advanced_button = QPushButton()
-        common_layout.addWidget(self.advanced_button, 3, 0, 1, 3)
+        queue_row.addWidget(self.advanced_button)
+        common_layout.addLayout(queue_row, 3, 0, 1, 3)
 
         guidance_group = QGroupBox()
         self.guidance_group = guidance_group
@@ -915,6 +952,8 @@ class MainWindow(QMainWindow):
 
         self.start_button = QPushButton()
         self.start_button.setObjectName("primaryButton")
+        self.continue_button = QPushButton()
+        self.continue_button.hide()
         self.cancel_button = QPushButton()
         self.cancel_button.setEnabled(False)
         self.open_work_button = QPushButton()
@@ -923,7 +962,7 @@ class MainWindow(QMainWindow):
         top_actions_layout = QHBoxLayout(self.top_actions)
         top_actions_layout.setContentsMargins(0, 1, 4, 1)
         top_actions_layout.setSpacing(6)
-        for button in (self.start_button, self.cancel_button, self.open_work_button, self.open_output_button):
+        for button in (self.start_button, self.continue_button, self.cancel_button, self.open_work_button, self.open_output_button):
             top_actions_layout.addWidget(button)
         self.setCentralWidget(central)
         for control in (
@@ -979,6 +1018,7 @@ class MainWindow(QMainWindow):
         for index in range(combo.count()):
             value = combo.itemData(index)
             if value in labels:
+                combo.setItemData(index, labels[value], Qt.ItemDataRole.UserRole + 1)
                 combo.setItemText(index, labels[value])
         restored = combo.findData(current)
         if restored >= 0:
@@ -1022,7 +1062,11 @@ class MainWindow(QMainWindow):
             TargetLanguage.SIMPLIFIED_CHINESE.value: self.tr("Simplified Chinese"),
             TargetLanguage.TRADITIONAL_CHINESE.value: self.tr("Traditional Chinese"),
             TargetLanguage.ENGLISH.value: self.tr("English (Experimental)"),
+            "ja": self.tr("Japanese SRT only"),
         })
+        self.target_language_combo.setToolTip(self.tr(
+            "Japanese SRT only runs speech recognition and timing. No translation model is needed."
+        ))
         self.refresh_device_button.setText(self.tr("Probing…") if self._device_probe_state == "running" else self.tr("Refresh"))
         self.model_manager_button.setText(self.tr("Manage models…"))
         self.output_label.setText(self.tr("Output folder"))
@@ -1038,43 +1082,45 @@ class MainWindow(QMainWindow):
         self.common_group.setTitle(self.tr("Output and performance"))
         self.recursive_check.setText(self.tr("Scan subfolders"))
         self.bilingual_check.setText(self.tr("Generate bilingual ASS"))
+        self.japanese_check.setText(self.tr("Also save Japanese SRT"))
+        self.japanese_check.setToolTip(self.tr("Save a separate Japanese SRT alongside the translation."))
         self.quality_check.setText(self.tr("Generate quality report"))
         self.quality_check.setToolTip(self.tr("Flags subtitle structure and possible risks; without an audio-verified reference, it does not measure recognition accuracy."))
         self.resume_check.setText(self.tr("Resume completed stages"))
         self.resume_check.setToolTip(self.tr("Reuse complete WAV, Japanese SRT, and translated subtitle files; disable this after changing models or key settings."))
         self.copy_check.setText(self.tr("Copy subtitles beside video"))
         self.speaker_check.setText(self.tr("Colour by speaker gender"))
-        self.asr_batch_label.setText(self.tr("ASR batch size"))
-        self._replace_combo_labels(self.asr_batch_combo, {
-            24: self.tr("High throughput (24)"),
-            16: self.tr("Performance (16)"),
-            8: self.tr("Low load (8)"),
-            4: self.tr("Compatibility (4)"),
+        self.queue_mode_label.setText(self.tr("Queue mode"))
+        self._replace_combo_labels(self.queue_mode_combo, {
+            "video": self.tr("Finish each video"),
+            "staged": self.tr("Process queue by stage"),
         })
-        batch_tooltip = "\n".join((
-            self.tr(
-                "Larger batches raise GPU throughput but also VRAM use and CPU feed pressure."
-            ),
-            self.tr(
-                "Qwen usually uses more VRAM than Anime; results at the same level vary by model and hardware."
-            ),
+        self.queue_mode_combo.setToolTip(self.tr(
+            "Stage mode extracts all audio, then transcribes all videos, then translates. It uses more temporary disk space."
         ))
-        self.asr_batch_combo.setToolTip(batch_tooltip)
-        self.batch_note.setText(self.tr("Lower for low VRAM or CPU-limited GPU idle."))
-        self.batch_note.setToolTip(batch_tooltip)
+        self._replace_combo_labels(self.extraction_combo, {
+            1: self.tr("1 extraction worker"),
+            2: self.tr("2 extraction workers"),
+        })
+        self.vram_label.setText(self.tr("GPU memory profile:"))
+        self._replace_combo_labels(self.vram_combo, {
+            12: self.tr("12 GiB and above"),
+            10: "10 GiB",
+            8: "8 GiB",
+            6: "6 GiB",
+        })
+        self._update_vram_profile_tooltip()
+        self._update_vram_note()
         self.advanced_button.setText(self.tr("Advanced settings…"))
         self.advanced_button.setToolTip(self.tr("Advanced subtitle and translation settings…"))
-        self.guidance_group.setTitle(self.tr("Tips"))
-        self.guidance_label.setText(self.tr(
-            "Drop videos or folders into the left panel\n"
-            "The work folder stores intermediate files; the output folder stores final subtitles\n"
-            "Do not reuse completed stages after changing models or key settings"
-        ))
+        self.guidance_group.setTitle(self.tr("Subtitle output"))
+        self._update_output_summary()
         self.log_toggle.setText(self.tr("Show logs"))
         resize_log_text = self.tr("Drag to resize the log panel")
         self.log_splitter_handle.setToolTip(resize_log_text)
         self.log_splitter_handle.setAccessibleName(resize_log_text)
         self.start_button.setText(self.tr("Start"))
+        self.continue_button.setText(self.tr("Continue unfinished tasks"))
         self.cancel_button.setText(self.tr("Cancel"))
         self.open_work_button.setText(self.tr("Open work folder"))
         self.open_output_button.setText(self.tr("Open output folder"))
@@ -1099,7 +1145,9 @@ class MainWindow(QMainWindow):
         self._update_model_status()
         self._refresh_device_status_text()
         self._rerender_tasks()
-        if not self.tasks:
+        if any(task.gpu_interrupted for task in self.tasks):
+            self.current_label.setText(self.tr("Queue paused for GPU memory"))
+        elif not self.tasks:
             self.current_label.setText(self.tr("Waiting for tasks"))
 
     def _connect_signals(self) -> None:
@@ -1113,12 +1161,18 @@ class MainWindow(QMainWindow):
         self.output_browse.clicked.connect(lambda: self._choose_directory(self.output_edit))
         self.work_browse.clicked.connect(lambda: self._choose_directory(self.work_edit))
         self.start_button.clicked.connect(self._start)
+        self.continue_button.clicked.connect(self._continue_after_gpu_pause)
         self.cancel_button.clicked.connect(self.controller.cancel)
         self.open_work_button.clicked.connect(self._open_work)
         self.open_output_button.clicked.connect(self._open_output)
         self.asr_combo.currentIndexChanged.connect(self._update_model_status)
+        self.vram_combo.currentIndexChanged.connect(self._update_vram_note)
+        self.vram_combo.activated.connect(self._vram_profile_selected)
         self.translator_combo.currentIndexChanged.connect(self._translator_changed)
         self.target_language_combo.currentIndexChanged.connect(self._target_language_changed)
+        self.bilingual_check.toggled.connect(self._bilingual_changed)
+        self.copy_check.toggled.connect(self._update_output_summary)
+        self.japanese_check.toggled.connect(self._update_output_summary)
         self.speaker_check.toggled.connect(self._update_model_status)
         self.advanced_button.clicked.connect(self._show_advanced_settings)
         self.refresh_device_button.clicked.connect(self._start_device_probe)
@@ -1132,6 +1186,7 @@ class MainWindow(QMainWindow):
         self.controller.log_received.connect(self._append_log)
         self.controller.overall_progress_changed.connect(self.overall_progress.setValue)
         self.controller.running_changed.connect(self._set_running)
+        self.controller.staged_progress.connect(self._update_staged_progress)
         self.controller.queue_finished.connect(self._queue_finished)
         self.language_manager.language_changed.connect(lambda _code: self.retranslate_ui())
         self.probe_on_startup_action.toggled.connect(
@@ -1153,6 +1208,46 @@ class MainWindow(QMainWindow):
         self.advanced_dialog.set_translator(str(self.translator_combo.currentData()))
         self._update_model_status()
 
+    def _update_translation_controls(self) -> None:
+        translate = self.target_language_combo.currentData() != "ja"
+        for widget in (
+            self.translator_label, self.bilingual_check, self.japanese_check, self.advanced_button,
+        ):
+            widget.setEnabled(translate)
+        self.translator_combo.setEnabled(translate and self.translator_combo.count() > 1)
+        self.speaker_check.setEnabled(translate and self.bilingual_check.isChecked())
+        self._update_vram_profile_tooltip()
+
+    def _bilingual_changed(self) -> None:
+        self._update_translation_controls()
+        self._update_model_status()
+        self._update_output_summary()
+
+    def _update_output_summary(self) -> None:
+        from video_to_zh_srt import job_output_language, output_path_for, subtitle_copy_paths, subtitle_output_paths
+
+        config = self._config_from_ui()
+        source = Path("video.mp4")
+        output = output_path_for(source, source, Path("output"), False, job_output_language(config))
+        subtitles = subtitle_output_paths(output, config)
+        copies = subtitle_copy_paths(source, subtitles, config) if config.copy_to_video_dir else {}
+        names = ", ".join(path.name.removeprefix("video") for path in subtitles.values())
+        copied = ", ".join(path.name.removeprefix("video") for _, path in copies.values())
+        self.guidance_label.setText(
+            self.tr("Output folder · {files}").format(files=names) + "\n"
+            + (self.tr("Beside each video · {files}").format(files=copied)
+               if copied else self.tr("Copy beside video is off"))
+        )
+        self._update_start_actions()
+
+    def _update_vram_profile_tooltip(self) -> None:
+        text = (
+            self.tr("Qwen ASR requires the 12 GiB profile or above.")
+            if self.target_language_combo.currentData() == "ja"
+            else self.tr("Profiles below 12 GiB require Anime Whisper and GalTransl 7B.")
+        )
+        self.vram_combo.setToolTip(text)
+
     def _populate_translator_combo(self, target: TargetLanguage, selected: TranslatorPreset) -> None:
         allowed = (
             (TranslatorPreset.SUGOI,)
@@ -1164,7 +1259,7 @@ class MainWindow(QMainWindow):
             self.translator_combo.addItem("", preset.value)
         wanted = selected if selected in allowed else allowed[0]
         self.translator_combo.setCurrentIndex(self.translator_combo.findData(wanted.value))
-        self.translator_combo.setEnabled(len(allowed) > 1)
+        self._update_translation_controls()
         self._replace_combo_labels(self.translator_combo, {
             TranslatorPreset.GALTRANSL.value: self.tr("GalTransl 7B (recommended)"),
             TranslatorPreset.SAKURA.value: "Sakura 14B",
@@ -1174,9 +1269,17 @@ class MainWindow(QMainWindow):
     def _target_language_changed(self) -> None:
         if self._target_change_guard or self.target_language_combo.currentData() is None:
             return
-        new_target = TargetLanguage(self.target_language_combo.currentData())
+        selected = self.target_language_combo.currentData()
+        self._update_translation_controls()
+        if selected == "ja":
+            self._update_model_status()
+            self._update_output_summary()
+            return
+        new_target = TargetLanguage(selected)
         old_target = self._active_target
         if old_target == new_target:
+            self._update_model_status()
+            self._update_output_summary()
             return
         current_wrap = self.wrap_spin.value() if self.advanced_dialog.wrap_check.isChecked() else 0
         if old_target == TargetLanguage.ENGLISH:
@@ -1210,6 +1313,7 @@ class MainWindow(QMainWindow):
         self.advanced_dialog.set_target_language(new_target)
         self.advanced_dialog.set_translator(str(self.translator_combo.currentData()))
         self._update_model_status()
+        self._update_output_summary()
 
     def _update_log_splitter_floor(self) -> int | None:
         if not hasattr(self, "log_splitter"):
@@ -1269,6 +1373,8 @@ class MainWindow(QMainWindow):
         return added
 
     def _task_status_text(self, task: GuiTask) -> str:
+        if task.status == TaskStatus.COMPLETED and task.no_japanese_cues:
+            return self.tr("Completed (no subtitle cues)")
         if task.status == TaskStatus.COMPLETED and task.review_count:
             return self.tr("Completed ({count} cues need review)").format(count=task.review_count)
         if task.status in (TaskStatus.WAITING, TaskStatus.FAILED, TaskStatus.CANCELLED) and not task.source_available:
@@ -1343,6 +1449,7 @@ class MainWindow(QMainWindow):
         self.task_table.setItem(row, 2, QTableWidgetItem(f"{task.progress_percent}%"))
         self.task_table.setItem(row, 3, QTableWidgetItem(""))
         self._update_retry_button()
+        self._update_start_actions()
 
     def _update_task_row(self, task: GuiTask) -> None:
         row = self._rows_by_id.get(task.task_id)
@@ -1354,17 +1461,21 @@ class MainWindow(QMainWindow):
         self.task_table.item(row, 1).setText(status_text)
         self.task_table.item(row, 1).setToolTip(status_text)
         self.task_table.item(row, 2).setText(f"{task.progress_percent}%")
-        output = task.outputs.get("ass") or task.outputs.get("srt")
+        output = task.outputs.get("ass") or task.outputs.get("srt") or task.outputs.get("ja_srt")
         output_text = str(output) if output else ""
         self.task_table.item(row, 3).setText(output_text)
-        self.task_table.item(row, 3).setToolTip(output_text)
-        if task.status == TaskStatus.RUNNING:
+        japanese_output = task.outputs.get("ja_srt")
+        self.task_table.item(row, 3).setToolTip("\n".join(
+            str(path) for path in (output, japanese_output if japanese_output != output else None) if path is not None
+        ))
+        if task.status == TaskStatus.RUNNING and not self.controller.config.staged_queue:
             self.current_label.setText(self.tr("{video} — {status}").format(video=task.video.name, status=task_text))
         elif task.status == TaskStatus.FAILED:
             self.log_toggle.setChecked(True)
         if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
             self._save_queue_state()
         self._update_retry_button()
+        self._update_start_actions()
 
     def _choose_files(self) -> None:
         names, _ = QFileDialog.getOpenFileNames(self, self.tr("Select videos"), "", self.tr("Video files (*.mp4 *.mkv *.mov *.avi *.wmv *.flv *.webm *.m4v *.ts)"))
@@ -1386,16 +1497,20 @@ class MainWindow(QMainWindow):
         if self.advanced_dialog.exec() != QDialog.DialogCode.Accepted:
             self.advanced_dialog.restore_snapshot(snapshot)
 
-    def _start_device_probe(self) -> None:
+    def _start_device_probe(self, *, memory_only: bool = False) -> None:
         if self._device_probe.state() != QProcess.ProcessState.NotRunning:
             return
+        self._memory_probe_only = memory_only
         self._device_probe_state = "running"
-        self._last_device_data = None
         self.device_status_label.setText(self.tr("Device: probing CUDA…"))
         self.device_status_label.setStyleSheet("color: #555;")
         self.refresh_device_button.setText(self.tr("Probing…"))
         probe_script = Path(__file__).with_name("device_probe.py")
-        self._device_probe.start(sys.executable, [str(probe_script)])
+        arguments = [str(probe_script)]
+        if memory_only:
+            arguments.append("--memory-only")
+        self._probe_timeout.start(30000 if memory_only else 90000)
+        self._device_probe.start(sys.executable, arguments)
 
     def _device_probe_error(self, error: QProcess.ProcessError) -> None:
         if error == QProcess.ProcessError.FailedToStart:
@@ -1403,38 +1518,165 @@ class MainWindow(QMainWindow):
             self.device_status_label.setToolTip(self._device_probe.errorString())
 
     def _device_probe_finished(self, exit_code: int, _status: QProcess.ExitStatus) -> None:
-        if self._device_probe_refresh_pending:
+        self._probe_timeout.stop()
+        previous = self._last_device_data
+        output = bytes(self._device_probe.readAllStandardOutput())
+        detail = bytes(self._device_probe.readAllStandardError()).decode("utf-8", errors="replace").strip()
+        data = None
+        if exit_code == 0:
+            for line in reversed(output.splitlines()):
+                try:
+                    payload = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(payload, dict) and "torch_cuda" in payload:
+                    data = payload
+                    break
+        if self._device_probe_refresh_pending and not self._start_after_probe:
             self._device_probe_refresh_pending = False
             self._start_device_probe()
             return
+        self._device_probe_refresh_pending = False
         self.refresh_device_button.setText(self.tr("Refresh"))
-        if exit_code != 0:
-            self._device_probe_state = "failed"
-            detail = bytes(self._device_probe.readAllStandardError()).decode("utf-8", errors="replace").strip()
-            self.device_status_label.setText(self.tr("Device: probe failed"))
-            self.device_status_label.setStyleSheet("color: #c0392b;")
-            self.device_status_label.setToolTip(detail)
-            return
-        data = None
-        for line in reversed(bytes(self._device_probe.readAllStandardOutput()).splitlines()):
-            try:
-                payload = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if isinstance(payload, dict) and "torch_cuda" in payload:
-                data = payload
-                break
         if data is None:
-            self._device_probe_state = "invalid"
-            self.device_status_label.setText(self.tr("Device: could not parse probe result"))
-            self.device_status_label.setStyleSheet("color: #c0392b;")
+            self._last_device_data = None
+            self._device_probe_state = "failed" if exit_code != 0 else "invalid"
+            self.device_status_label.setToolTip(detail)
+        else:
+            self._device_probe_state = "ready"
+            if self._memory_probe_only and previous is not None and not previous.get("memory_only"):
+                data = {**previous, **{k: data[k] for k in ("torch_cuda", "gpu_name", "gpu_total_bytes", "gpu_free_bytes")
+                                       if k in data}}
+            elif self._memory_probe_only:
+                data["memory_only"] = True
+            self._last_device_data = data
+            if self._auto_vram_profile and type(data.get("gpu_total_bytes")) is int:
+                total = data["gpu_total_bytes"]
+                recommended = next((p for p in VRAM_PROFILES if profile_fits_capacity(p, total)), min(VRAM_PROFILES))
+                config = self._config_from_ui()
+                if profile_supports_models(recommended, config.asr, config.active_translator):
+                    self._set_combo_value(self.vram_combo, recommended)
+        self._refresh_device_status_text()
+        self._update_vram_note()
+        if self._start_after_probe:
+            if not self._memory_probe_only:
+                self._start_device_probe(memory_only=True)
+                return
+            self._start_after_probe = False
+            continuing = self._continue_gpu_after_probe
+            self._continue_gpu_after_probe = False
+            self._update_start_actions()
+            self._start(check_memory=True, continue_gpu=continuing)
+
+    def _vram_profile_selected(self, _index: int) -> None:
+        self._auto_vram_profile = False
+
+    @staticmethod
+    def _set_item_availability(combo: QComboBox, index: int, reason: str) -> None:
+        item = combo.model().item(index)
+        item.setEnabled(not reason)
+        item.setToolTip(reason)
+
+    def _update_vram_choices(self, config: GuiConfig) -> None:
+        profile = config.vram_profile
+        if profile is None:
             return
-        self._device_probe_state = "ready"
-        self._last_device_data = data
-        text, colour = format_device_status(data)
-        self.device_status_label.setText(text)
-        self.device_status_label.setStyleSheet(f"color: {colour};")
-        self.device_status_label.setToolTip(format_device_tooltip(data))
+        needs_high = self.tr("Requires the 12 GiB profile or above.")
+        for combo, available in (
+            (self.asr_combo, lambda name: profile_supports_models(profile, name, None)),
+            (self.translator_combo, lambda name: profile_supports_models(profile, "anime", name)),
+            (self.target_language_combo, lambda name: name == "ja" or profile_supports_models(
+                profile, "anime", DEFAULT_TRANSLATOR_BY_TARGET[TargetLanguage(name)],
+            )),
+        ):
+            for index in range(combo.count()):
+                allowed = available(combo.itemData(index))
+                item = combo.model().item(index)
+                base_text = item.data(Qt.ItemDataRole.UserRole + 1)
+                if base_text is None:
+                    base_text = item.text()
+                    item.setData(base_text, Qt.ItemDataRole.UserRole + 1)
+                text = base_text if allowed else self.tr("{option} · 12 GiB+").format(option=base_text)
+                if item.text() != text:
+                    item.setText(text)
+                self._set_item_availability(combo, index, "" if allowed else needs_high)
+
+        total = (self._last_device_data or {}).get("gpu_total_bytes")
+        for index in range(self.vram_combo.count()):
+            candidate = self.vram_combo.itemData(index)
+            ok = type(total) is not int or profile_fits_capacity(candidate, total)
+            self._set_item_availability(
+                self.vram_combo, index, "" if ok else self.tr("This profile exceeds the detected GPU capacity."),
+            )
+
+    def _vram_compatibility_issue(self, config: GuiConfig) -> str:
+        profile = config.vram_profile
+        if profile is None:
+            return ""
+        if not profile_supports_models(profile, config.asr, config.active_translator):
+            return self._vram_model_requirement(config)
+        total = (self._last_device_data or {}).get("gpu_total_bytes")
+        if type(total) is int and not profile_fits_capacity(profile, total):
+            if not profile_fits_capacity(min(VRAM_PROFILES), total):
+                return self.tr("This GPU has {total:.1f} GiB. The lowest supported profile needs a 6 GiB card.").format(
+                    total=total / MIB / 1024,
+                )
+            return self.tr("This GPU has {total:.1f} GiB. Select a supported lower profile.").format(total=total / MIB / 1024)
+        return ""
+
+    def _vram_issue(self, config: GuiConfig, *, check_free: bool) -> str:
+        issue = self._vram_compatibility_issue(config)
+        profile = config.vram_profile
+        if issue or profile is None:
+            return issue
+        data = self._last_device_data or {}
+        total = data.get("gpu_total_bytes")
+        free = data.get("gpu_free_bytes")
+        if type(total) is int and type(free) is int and 0 <= free <= total and data.get("torch_cuda"):
+            required = minimum_free_mib(profile, config.asr, config.active_translator)
+            if free < required * MIB:
+                return self.tr("Only {free:.1f} GiB is free. This profile needs {required:.2f} GiB. Close GPU apps or choose a lower profile.").format(
+                    free=free / MIB / 1024, required=required / 1024,
+                )
+        elif check_free:
+            return self.tr("Could not verify CUDA memory. Refresh the device status before starting.")
+        return ""
+
+    def _vram_model_requirement(self, config: GuiConfig) -> str:
+        if config.japanese_only:
+            return self.tr("Qwen ASR needs 12 GiB or above. Select Anime or raise the profile.")
+        if config.target_language == TargetLanguage.ENGLISH:
+            return self.tr("English subtitles need 12 GiB or above. Select Chinese or Japanese, or raise the profile.")
+        return self.tr("This profile needs Anime and GalTransl 7B. Change models or raise the profile.")
+
+    def _update_vram_note(self) -> None:
+        config = self._config_from_ui()
+        self._update_vram_choices(config)
+        compatibility_issue = self._vram_compatibility_issue(config)
+        issue = self._vram_issue(config, check_free=False)
+        data = self._last_device_data or {}
+        total, free = data.get("gpu_total_bytes"), data.get("gpu_free_bytes")
+        colour = "#c0392b" if compatibility_issue else "#a56500" if issue else "#666"
+        self.vram_note.setStyleSheet(f"color: {colour};")
+        self.vram_note.setText(issue or (
+            self.tr("{free:.1f} of {total:.1f} GiB free").format(free=free / MIB / 1024, total=total / MIB / 1024)
+            if type(total) is int and type(free) is int
+            else self.tr("Checked before starting")
+        ))
+        self._update_start_actions(compatibility_issue)
+
+    def _update_start_actions(self, compatibility_issue: str | None = None) -> None:
+        if compatibility_issue is None:
+            compatibility_issue = self._vram_compatibility_issue(self._config_from_ui())
+        idle = not self.controller.is_running and not self._start_after_probe
+        enabled = idle and not compatibility_issue
+        self.start_button.setEnabled(enabled)
+        self.start_button.setToolTip(compatibility_issue or self.guidance_label.text())
+        has_interrupted = any(task.gpu_interrupted and task.status in (TaskStatus.WAITING, TaskStatus.FAILED)
+                              for task in self.tasks)
+        self.continue_button.setVisible(idle and has_interrupted)
+        self.continue_button.setEnabled(enabled)
+        self.continue_button.setToolTip(compatibility_issue or self.tr("Reuse verified stages with the current settings."))
 
     def _refresh_device_status_text(self) -> None:
         if self._device_probe_state == "running":
@@ -1505,7 +1747,7 @@ class MainWindow(QMainWindow):
             return
         task = self.tasks[row]
         review_path, terms_path = task_report_paths(task)
-        output = task.outputs.get("ass") or task.outputs.get("srt")
+        output = task.outputs.get("ass") or task.outputs.get("srt") or task.outputs.get("ja_srt")
 
         menu = QMenu(self)
         report_action = menu.addAction(self.tr("View review / terms report…"))
@@ -1527,17 +1769,23 @@ class MainWindow(QMainWindow):
         )
         retry_action.triggered.connect(lambda _checked=False, r=row: self._retry_single_row(r))
 
+        if task.status == TaskStatus.COMPLETED:
+            reprocess_action = menu.addAction(self.tr("Reprocess with current settings"))
+            reprocess_action.setEnabled(not self.controller.is_running and not self._start_after_probe)
+            reprocess_action.triggered.connect(lambda _checked=False, r=row: self._retry_single_row(r, completed=True))
+
         remove_action = menu.addAction(self.tr("Remove from list"))
         remove_action.setEnabled(not self.controller.is_running)
         remove_action.triggered.connect(lambda _checked=False, r=row: self._remove_single_row(r))
 
         menu.exec(self.task_table.viewport().mapToGlobal(pos))
 
-    def _retry_single_row(self, row: int) -> None:
-        if self.controller.is_running or not (0 <= row < len(self.tasks)):
+    def _retry_single_row(self, row: int, *, completed: bool = False) -> None:
+        if self.controller.is_running or self._start_after_probe or not (0 <= row < len(self.tasks)):
             return
         task = self.tasks[row]
-        if task.status not in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+        eligible = (TaskStatus.COMPLETED,) if completed else (TaskStatus.FAILED, TaskStatus.CANCELLED)
+        if task.status not in eligible:
             return
         task.reset_for_retry()
         self._update_task_row(task)
@@ -1546,6 +1794,8 @@ class MainWindow(QMainWindow):
             self.overall_progress.setValue(round(total / len(self.tasks)))
         self._save_queue_state()
         self._update_retry_button()
+        if completed:
+            self.current_label.setText(self.tr("Task queued. Start to apply the current settings."))
 
     def _remove_single_row(self, row: int) -> None:
         if self.controller.is_running or not (0 <= row < len(self.tasks)):
@@ -1556,6 +1806,7 @@ class MainWindow(QMainWindow):
         self._rebuild_row_map()
         self._save_queue_state()
         self._update_retry_button()
+        self._update_start_actions()
 
     def _remove_selected(self) -> None:
         if self.controller.is_running:
@@ -1568,6 +1819,7 @@ class MainWindow(QMainWindow):
         self._rebuild_row_map()
         self._save_queue_state()
         self._update_retry_button()
+        self._update_start_actions()
 
     def _clear_tasks(self) -> None:
         if self.controller.is_running:
@@ -1578,6 +1830,7 @@ class MainWindow(QMainWindow):
         self.overall_progress.setValue(0)
         self._save_queue_state()
         self._update_retry_button()
+        self._update_start_actions()
 
     def _rebuild_row_map(self) -> None:
         self._rows_by_id = {task.task_id: row for row, task in enumerate(self.tasks)}
@@ -1589,13 +1842,17 @@ class MainWindow(QMainWindow):
             recursive=self.recursive_check.isChecked(),
             asr=AsrPreset(self.asr_combo.currentData()),
             translator=TranslatorPreset(self.translator_combo.currentData()),
-            target_language=TargetLanguage(self.target_language_combo.currentData()),
+            target_language=self._active_target,
             bilingual=self.bilingual_check.isChecked(),
+            output_japanese=self.japanese_check.isChecked(),
+            japanese_only=self.target_language_combo.currentData() == "ja",
             quality_report=self.quality_check.isChecked(),
             resume=self.resume_check.isChecked(),
+            staged_queue=self.queue_mode_combo.currentData() == "staged",
+            extraction_workers=int(self.extraction_combo.currentData()),
             copy_to_video_dir=self.copy_check.isChecked(),
             cleanup_policy=CleanupPolicy(self.cleanup_combo.currentData()),
-            asr_batch_size=int(self.asr_batch_combo.currentData()),
+            vram_profile=int(self.vram_combo.currentData()),
             context_size=self.context_spin.value(),
             translate_batch_size=self.batch_spin.value(),
             display_wrap_max_chars=self.wrap_spin.value() if self.advanced_dialog.wrap_check.isChecked() else 0,
@@ -1616,8 +1873,16 @@ class MainWindow(QMainWindow):
             ),
         )
 
-    def _start(self) -> None:
-        waiting = [task for task in self.tasks if task.status == TaskStatus.WAITING]
+    def _continue_after_gpu_pause(self) -> None:
+        if any(task.gpu_interrupted for task in self.tasks):
+            self._start(continue_gpu=True)
+
+    def _start(self, *, check_memory: bool = False, continue_gpu: bool = False) -> None:
+        if self._start_after_probe or self.controller.is_running:
+            return
+        waiting = [task for task in self.tasks if task.status == TaskStatus.WAITING or (
+            continue_gpu and task.status == TaskStatus.FAILED and task.gpu_interrupted
+        )]
         if not waiting:
             QMessageBox.information(self, self.tr("No tasks"), self.tr("Add a video task first."))
             return
@@ -1631,10 +1896,17 @@ class MainWindow(QMainWindow):
                                 self.tr("Select an output directory and a work directory."))
             return
         config = self._config_from_ui()
+        if continue_gpu:
+            config = replace(config, resume=True)
+        compatibility_issue = self._vram_compatibility_issue(config)
+        if compatibility_issue:
+            QMessageBox.warning(self, self.tr("GPU memory profile"), compatibility_issue)
+            return
         errors = config.validate()
         if errors:
             messages = {
                 "asr_batch_positive": self.tr("ASR batch size must be greater than 0."),
+                "vram_profile_models": self._vram_model_requirement(config),
                 "context_nonnegative": self.tr("Translation context cannot be negative."),
                 "translate_batch_nonnegative": self.tr("Translation batch size cannot be negative."),
                 "wrap_nonnegative": self.tr("Maximum characters per line cannot be negative."),
@@ -1661,11 +1933,36 @@ class MainWindow(QMainWindow):
             preview = "\n".join(str(path) for path in missing[:8])
             QMessageBox.warning(self, self.tr("Models incomplete"), self.tr("The selected models are missing files:\n{files}").format(files=preview))
             return
+        if not check_memory:
+            try:
+                config.validate_queue_paths(self.tasks)
+            except (ValueError, OSError) as exc:
+                QMessageBox.warning(self, self.tr("Invalid settings"), str(exc))
+                return
+            self._start_after_probe = True
+            self._continue_gpu_after_probe = continue_gpu
+            self._update_start_actions()
+            self._start_device_probe(memory_only=True)
+            return
+        issue = self._vram_issue(config, check_free=True)
+        if issue:
+            QMessageBox.warning(self, self.tr("GPU memory profile"), issue)
+            return
+        for task in waiting:
+            if task.status == TaskStatus.FAILED and task.source_available:
+                task.reset_for_retry()
+                self._update_task_row(task)
         self._save_settings()
         try:
             self.controller.start(self.tasks, config)
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, self.tr("Invalid settings"), str(exc))
+        else:
+            if self.controller.is_running:
+                for task in waiting:
+                    if task.source_available:
+                        task.gpu_interrupted = False
+                self._save_queue_state()
 
     def _open_output(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(self.output_edit.text()).expanduser().resolve())))
@@ -1682,8 +1979,8 @@ class MainWindow(QMainWindow):
         config = self._config_from_ui()
         keys = required_model_keys(
             config.asr.value,
-            config.translator.value,
-            colour_by_speaker=config.colour_by_speaker,
+            config.active_translator,
+            colour_by_speaker=config.uses_speaker_colours,
         )
         dialog = ModelDownloadDialog(
             self,
@@ -1766,6 +2063,7 @@ class MainWindow(QMainWindow):
 
     def _update_model_status(self) -> None:
         config = self._config_from_ui()
+        self._update_vram_note()
         unavailable = unavailable_model_states(config)
         missing = missing_model_files(config)
         if unavailable:
@@ -1782,7 +2080,10 @@ class MainWindow(QMainWindow):
             details.extend(str(path) for path in missing)
             self.model_status_label.setToolTip("\n".join(details))
         else:
-            self.model_status_label.setText(self.tr("Selected model files are complete"))
+            self.model_status_label.setText(
+                self.tr("ASR models ready · No translation needed")
+                if config.japanese_only else self.tr("Selected model files are complete")
+            )
             self.model_status_label.setStyleSheet("color: #18864b;")
             self.model_status_label.setToolTip("")
 
@@ -1794,7 +2095,6 @@ class MainWindow(QMainWindow):
         self.log_edit.ensureCursorVisible()
 
     def _set_running(self, running: bool) -> None:
-        self.start_button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
         for widget in (
             self.add_files_button, self.add_folder_button, self.remove_button, self.clear_button,
@@ -1803,6 +2103,7 @@ class MainWindow(QMainWindow):
             widget.setEnabled(not running)
         self._update_retry_button()
         self.reset_settings_action.setEnabled(not running)
+        self._update_start_actions()
 
     def _restore_settings(self) -> None:
         defaults = GuiConfig()
@@ -1872,6 +2173,9 @@ class MainWindow(QMainWindow):
         self._set_combo_value(self.cleanup_combo, self.settings.value("cleanup", defaults.cleanup_policy.value, str))
         self.recursive_check.setChecked(defaults.recursive if migrate_common_defaults else self.settings.value("recursive", defaults.recursive, bool))
         self.bilingual_check.setChecked(defaults.bilingual if migrate_common_defaults else self.settings.value("bilingual", defaults.bilingual, bool))
+        self.japanese_check.setChecked(self.settings.value("output_japanese", defaults.output_japanese, bool))
+        if self.settings.value("japanese_only", False, bool):
+            self._set_combo_value(self.target_language_combo, "ja")
         self.quality_check.setChecked(self.settings.value("quality", defaults.quality_report, bool))
         self.resume_check.setChecked(defaults.resume if migrate_common_defaults else self.settings.value("resume", defaults.resume, bool))
         self.copy_check.setChecked(defaults.copy_to_video_dir if migrate_common_defaults else self.settings.value("copy", defaults.copy_to_video_dir, bool))
@@ -1883,7 +2187,12 @@ class MainWindow(QMainWindow):
         self.open_output_on_finish_action.setChecked(
             self.settings.value("open_output_on_finish", False, bool)
         )
-        self._set_asr_batch_value(self.settings.value("asr_batch", defaults.asr_batch_size, int))
+        self.queue_mode_combo.setCurrentIndex(int(self.settings.value("staged_queue", False, bool)))
+        workers = self.settings.value("extraction_workers", defaults.extraction_workers, int)
+        self.extraction_combo.setCurrentIndex(1 if workers == 2 else 0)
+        profile = self.settings.value("vram_profile", 0, int)
+        self._auto_vram_profile = profile not in VRAM_PROFILES
+        self._set_combo_value(self.vram_combo, profile if not self._auto_vram_profile else DEFAULT_VRAM_PROFILE)
         self.context_spin.setValue(self.settings.value("context", defaults.context_size, int))
         self.batch_spin.setValue(self.settings.value("batch", defaults.translate_batch_size, int))
         opencc_value = self.settings.value("opencc_config", defaults.opencc_config, str)
@@ -1949,6 +2258,7 @@ class MainWindow(QMainWindow):
             self._append_task_row(task)
             if task.status != TaskStatus.WAITING:
                 self._update_task_row(task)
+        self._update_start_actions()
 
     def _centre_on_primary_screen(self) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -1984,9 +2294,12 @@ class MainWindow(QMainWindow):
             "last_english_wrap": self._last_english_wrap,
             "cleanup": config.cleanup_policy.value, "recursive": config.recursive,
             "bilingual": config.bilingual, "quality": config.quality_report,
+            "output_japanese": config.output_japanese,
+            "japanese_only": config.japanese_only,
             "resume": config.resume, "copy": config.copy_to_video_dir,
             "speaker": config.colour_by_speaker, "context": config.context_size,
-            "asr_batch": config.asr_batch_size,
+            "vram_profile": 0 if self._auto_vram_profile else config.vram_profile,
+            "staged_queue": config.staged_queue, "extraction_workers": config.extraction_workers,
             "batch": config.translate_batch_size, "wrap": config.display_wrap_max_chars,
             "opencc_config": config.opencc_config,
             "glossary_path": str(config.glossary_path) if config.glossary_path is not None else "",
@@ -2008,17 +2321,10 @@ class MainWindow(QMainWindow):
         self._save_queue_state()
 
     @staticmethod
-    def _set_combo_value(combo: QComboBox, value: str) -> None:
+    def _set_combo_value(combo: QComboBox, value: str | int) -> None:
         index = combo.findData(value)
         if index >= 0:
             combo.setCurrentIndex(index)
-
-    def _set_asr_batch_value(self, value: int) -> None:
-        index = self.asr_batch_combo.findData(value)
-        if index < 0:
-            self.asr_batch_combo.addItem(self.tr("Custom (batch size {value})").format(value=value), value)
-            index = self.asr_batch_combo.count() - 1
-        self.asr_batch_combo.setCurrentIndex(index)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.controller.is_running:
@@ -2031,17 +2337,41 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._device_probe_refresh_pending = False
+        self._start_after_probe = False
         if self._device_probe.state() != QProcess.ProcessState.NotRunning:
             self._device_probe.kill()
             self._device_probe.waitForFinished(1000)
         self._save_settings()
         event.accept()
 
+    def _update_staged_progress(self, stage: str, done: int, total: int) -> None:
+        label = {
+            "extract": self.tr("Extracting audio"),
+            "asr": self.tr("Japanese ASR"),
+            "translate": self.tr("Translation"),
+            "ass": self.tr("Generating ASS"),
+            "quality": self.tr("Quality check"),
+            "cleanup": self.tr("Cleaning intermediate files"),
+        }.get(stage, stage)
+        self.current_label.setText(f"{label} {done}/{total}")
+
     def _queue_finished(self) -> None:
+        if self.controller.gpu_memory_failed:
+            interrupted = self.controller.interrupted_task_ids
+            for task in self.tasks:
+                if task.task_id in interrupted or task.status == TaskStatus.WAITING:
+                    task.gpu_interrupted = True
         self._save_queue_state()
+        self._update_start_actions()
         self.current_label.setText(self.tr("Queue finished"))
         if self._close_when_finished:
             self._close_when_finished = False
             self.close()
+        elif self.controller.gpu_memory_failed:
+            self.current_label.setText(self.tr("Queue paused for GPU memory"))
+            QMessageBox.warning(
+                self, self.tr("GPU memory profile"),
+                self.tr("CUDA memory was insufficient or could not be verified. Free GPU memory or lower the profile, then choose Continue unfinished tasks."),
+            )
         elif self.open_output_on_finish_action.isChecked():
             self._open_output()

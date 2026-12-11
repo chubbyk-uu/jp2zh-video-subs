@@ -53,8 +53,9 @@ def test_gui_config_builds_pipeline_command(tmp_path):
     assert command[command.index("--qwen-batch-size") + 1] == "12"
     assert command[command.index("--context-size") + 1] == "9"
     assert command[command.index("--bilingual-zh-colour") + 1] == "&H0000FFFF"
-    for flag in ("--no-bilingual", "--quality-report", "--resume", "--no-copy-to-video-dir", "--colour-by-speaker"):
+    for flag in ("--no-bilingual", "--quality-report", "--resume", "--no-copy-to-video-dir"):
         assert flag in command
+    assert "--colour-by-speaker" not in command
 
 
 def test_gui_config_rejects_invalid_common_values():
@@ -83,6 +84,16 @@ def test_gui_config_uses_selected_anime_batch_flag():
     )
     assert command[command.index("--anime-batch-size") + 1] == "16"
     assert "--qwen-batch-size" not in command
+
+
+def test_gui_vram_profile_uses_pipeline_profile_and_checks_models(tmp_path):
+    config = GuiConfig(vram_profile=8)
+    command = config.build_command(tmp_path / "input.mp4", tmp_path / "events", tmp_path / "cancel")
+    assert command[command.index("--vram-profile") + 1] == "8"
+    assert "--anime-batch-size" not in command
+    for overrides in ({"asr": AsrPreset.QWEN}, {"translator": TranslatorPreset.SAKURA}):
+        assert "vram_profile_models" in {error.code for error in GuiConfig(vram_profile=10, **overrides).validate()}
+        assert not GuiConfig(vram_profile=12, **overrides).validate()
 
 
 def test_sugoi_gui_command_omits_unsupported_context_and_normalizes_batch_zero():
@@ -254,3 +265,8 @@ def test_pending_queue_serialization_skips_completed_and_keeps_missing_videos(tm
         (v_gone.absolute(), TaskStatus.CANCELLED, ""),
     ]
     assert not restored[-1].source_available
+
+
+def test_gui_config_rejects_invalid_extraction_workers():
+    issues = GuiConfig(extraction_workers=3).validate()
+    assert [issue.code for issue in issues] == ["extraction_workers_invalid"]

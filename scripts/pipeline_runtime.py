@@ -21,6 +21,22 @@ class PipelineCancelled(Exception):
     """Raised when a cooperative pipeline cancellation has been requested."""
 
 
+class GpuMemoryError(RuntimeError):
+    """A GPU allocation failed and the current queue should stop."""
+
+
+def is_gpu_memory_error(error: Exception | str) -> bool:
+    message = str(error).casefold()
+    return (
+        isinstance(error, GpuMemoryError)
+        or any(marker in message for marker in (
+            "cuda out of memory", "cudaerroroutofmemory", "cublas_status_alloc_failed",
+            "cuda error: out of memory", "failed to allocate cuda", "allocating cuda buffer failed",
+        ))
+        or ("out of memory" in message and ("cuda" in message or "gpu" in message))
+    )
+
+
 class CancellationToken:
     """Cancellation requested either in-process or by creating a control file.
 

@@ -32,7 +32,7 @@ python scripts/video_to_zh_srt.py path/to/input.mp4 --asr qwen      # Qwen 对�
 1. Qwen 默认用 WhisperSeg 做 frame（`--qwen-vad-backend whisperseg`）：`max_speech=5.0` 是软目标，使用 1 秒回看和 8 秒硬上限选择概率谷；其余参数为 `max_group=6.0`、`chunk_threshold=1.0`、`min_frame=0.1`、`threshold=0.35`。
 2. Qwen 默认直接使用短 WhisperSeg frame（`--qwen-whisperseg-context-mode none`）。`merge` 仍可用于实验，但当前测试里更长的 merge 窗口会增加 Qwen 幻觉和尾部漂移，所以不是默认。`pad` 模式及其 pre/post/ratio 参数已从 CLI 删除；它曾是额外 per-frame context expansion，和 semantic scene processing window 不是一回事。无论 `none` 还是 `merge`，Qwen 都只听 owned WhisperSeg frame 的精确首尾；`--qwen-scene-asr-pad-seconds 0.35` 只扩展 WhisperSeg 的 scene 输入窗口，不会扩展最终 Qwen job。
 3. 切片分批送入 `Qwen3-ASR-1.7B`；生成参数默认也是 WJ 风格：`max_new_tokens=4096`、`repetition_penalty=1.1`、动态预算 `20` tokens/音频秒。
-4. 模型带标点的 `result.text` 作为权威文本内容；单独的 `Qwen3-ForcedAligner-0.6B` 给出逐字时间。句子按标点和较大的内部时间间隙切分，再由对齐器定时。同一 clip 内相邻 cue 只有在间隔小于 1.5 秒且合并后不超过 80 个内容字符 / 8 秒时才会合并。
+4. 模型带标点的 `result.text` 提供听写文本，`Qwen3-ForcedAligner-0.6B` 提供逐字时间。按标点分句时，也会参考对齐结果中原本存在的长停顿。压缩单字时长产生的空隙不会触发断句。同一 clip 内相邻字幕可以在同一语音区间内合并，合并仍受间隔低于 1.5 秒、最多 80 个内容字符和 8 秒的限制。
 5. Qwen 默认开启 semantic scene，让 WhisperSeg frame 不跨声学场景边界。如果 forced aligner 把一个切片的词压到异常时间段里，Qwen 线会先用 VAD-guided fallback recovery 修复，再进入字幕塑形。step-down retry 已实现但默认关闭。
 
 Qwen A/B 对比时，如果想关掉 VAD 切片、回退到固定 30 秒均匀平铺，用

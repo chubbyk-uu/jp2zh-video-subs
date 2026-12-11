@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import errno
 import hashlib
 import importlib
 import json
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
@@ -44,13 +46,19 @@ from pipeline_configs import (
 from pipeline_runtime import (
     CancellationToken,
     EventWriter,
+    GpuMemoryError,
     PIPELINE_STAGES,
     VIDEO_EXTENSIONS,
     PipelineCancelled,
+    is_gpu_memory_error,
 )
 from portable_runtime import project_root, scripts_dir
 from path_locks import path_locks
+from queue_process_guard import queue_process_guard
 from srt_utils import count_overlong_srt_lines, wrap_srt_display_file
+from staged_asr import AsrSessionError, StagedAsr
+from staged_queue import run_staged_queue
+from staged_translation import StagedTranslation, TranslationSessionError
 from target_languages import (
     DEFAULT_OPENCC_CONFIG,
     OPENCC_CONFIGS,
@@ -60,6 +68,10 @@ from target_languages import (
     translator_supports_target,
 )
 from translation_common import load_glossary_file, translation_review_path
+from vram_profiles import (
+    MIB, VRAM_PROFILES, asr_free_mib, profile_fits_capacity,
+    profile_supports_models, translation_free_mib,
+)
 
 
 PROJECT_ROOT = project_root(Path(__file__))
@@ -82,6 +94,7 @@ SUGOI_MODEL = PROJECT_ROOT / "models" / "Sugoi-14B-Ultra-GGUF" / "Sugoi-14B-Ultr
 ANIME_PREFIX_SKIP = {"language", "min_cue_seconds", "text_backend"}
 CLEANUP_POLICIES = ("keep_all", "delete_audio", "final_only")
 MANIFEST_SCHEMA = 2
+QWEN_ASR_PROCESSING_SCHEMA = "asr-scene-timestamps-6"
 FFMPEG_AUDIO_SETTINGS = {
     "channels": 1,
     "sample_rate": 16000,
@@ -124,6 +137,55 @@ def _terminate_process(proc: subprocess.Popen, timeout: float = 5.0) -> None:
         proc.wait()
 
 
+def check_profile_memory(args: argparse.Namespace, stage: str, cancel_token: CancellationToken) -> None:
+    profile = getattr(args, "vram_profile", None)
+    if profile is None:
+        return
+    required = (
+        asr_free_mib(args.asr) if stage == "asr" else translation_free_mib(profile, args.translator)
+    )
+    cancel_token.raise_if_cancelled()
+    probe = SCRIPTS_DIR / "jp2zh_gui" / "device_probe.py"
+    with subprocess.Popen(
+        [sys.executable, str(probe), "--memory-only"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    ) as process:
+        deadline = time.monotonic() + 30
+        try:
+            while True:
+                cancel_token.raise_if_cancelled()
+                try:
+                    output, _ = process.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise GpuMemoryError("CUDA memory check timed out") from None
+        finally:
+            if process.poll() is None:
+                _terminate_process(process)
+    cancel_token.raise_if_cancelled()
+    data = None
+    if process.returncode == 0:
+        for line in reversed(output.splitlines()):
+            try:
+                candidate = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(candidate, dict) and "torch_cuda" in candidate:
+                data = candidate
+                break
+    if not data or not data["torch_cuda"]:
+        raise GpuMemoryError("Could not verify available CUDA memory")
+    total = data.get("gpu_total_bytes")
+    free = data.get("gpu_free_bytes")
+    if type(total) is not int or type(free) is not int or not 0 <= free <= total:
+        raise GpuMemoryError("Could not verify available CUDA memory")
+    if not profile_fits_capacity(profile, total):
+        raise GpuMemoryError(f"{profile} GiB profile selected, GPU capacity is {total // MIB} MiB")
+    if free < required * MIB:
+        raise GpuMemoryError(f"{stage}: {free // MIB} MiB free, {required} MiB required")
+
+
 def run(
     command: list[str],
     log: JobLog | None = None,
@@ -145,6 +207,9 @@ def run(
     stdout = subprocess.PIPE if log is not None else None
     stderr = subprocess.STDOUT if log is not None else None
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    if os.name == "nt" and Path(command[0]) == Path(sys.executable):
+        # Embedded Python can ignore PYTHONUTF8 from the environment.
+        command = [command[0], "-X", "utf8", *command[1:]]
     with subprocess.Popen(
         command,
         stdout=stdout,
@@ -153,10 +218,13 @@ def run(
         creationflags=creationflags,
     ) as proc:
         reader: threading.Thread | None = None
+        reader_error: Exception | None = None
+        gpu_memory_error: str | None = None
         if log is not None:
             assert proc.stdout is not None
 
             def stream_output() -> None:
+                nonlocal gpu_memory_error
                 assert proc.stdout is not None
                 pending = ""
                 decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -164,19 +232,31 @@ def run(
                     chunk = proc.stdout.read1(8192)
                     text = decoder.decode(chunk, final=not chunk)
                     log.write_raw(text)
-                    if output_line is not None:
-                        pending += text.replace("\r", "\n")
-                        lines = pending.split("\n")
-                        pending = lines.pop()
-                        for line in lines:
-                            if line.strip():
-                                output_line(line.strip())
+                    pending += text.replace("\r", "\n")
+                    lines = pending.split("\n")
+                    pending = lines.pop()
+                    for line in lines:
+                        line = line.strip()
+                        if line and is_gpu_memory_error(line):
+                            gpu_memory_error = line
+                        if line and output_line is not None:
+                            output_line(line)
                     if not chunk:
                         break
-                if output_line is not None and pending.strip():
-                    output_line(pending.strip())
+                if pending.strip():
+                    if is_gpu_memory_error(pending):
+                        gpu_memory_error = pending.strip()
+                    if output_line is not None:
+                        output_line(pending.strip())
 
-            reader = threading.Thread(target=stream_output, daemon=True)
+            def read_output() -> None:
+                nonlocal reader_error
+                try:
+                    stream_output()
+                except Exception as exc:
+                    reader_error = exc
+
+            reader = threading.Thread(target=read_output, daemon=True)
             reader.start()
 
         cancelled = False
@@ -185,13 +265,20 @@ def run(
                 cancelled = True
                 _terminate_process(proc)
                 break
+            if reader_error is not None:
+                _terminate_process(proc)
+                break
             time.sleep(0.1)
 
         if reader is not None:
             reader.join()
         if cancelled:
             raise PipelineCancelled("Pipeline cancellation requested")
+        if reader_error is not None:
+            raise reader_error
         if proc.returncode:
+            if gpu_memory_error:
+                raise GpuMemoryError(gpu_memory_error)
             raise subprocess.CalledProcessError(proc.returncode, command)
 
 
@@ -358,6 +445,12 @@ def translation_provenance(
         "lead_out_seconds": getattr(args, "lead_out_seconds", 0.5),
         "min_display_seconds": getattr(args, "min_display_seconds", 1.5),
     }
+    profile = VRAM_PROFILES.get(getattr(args, "vram_profile", None))
+    if profile is not None:
+        if profile.translation_gpu_layers is not None:
+            payload["translation_gpu_layers"] = profile.translation_gpu_layers
+        if profile.translation_ubatch is not None:
+            payload["translation_ubatch"] = profile.translation_ubatch
     if ja_srt is not None:
         payload["input"] = hashed_output_identity(ja_srt)
     if output_srt is not None:
@@ -379,7 +472,9 @@ def translation_provenance_matches(
         return False
     stored.pop("terms_report", None)
     try:
-        return stored == translation_provenance(args, ja_srt, output_srt)
+        return stored == translation_provenance(
+            args, ja_srt, output_srt, glossary_identity=getattr(args, "queue_glossary_identity", None),
+        )
     except OSError:
         return False
 
@@ -440,33 +535,40 @@ def audio_provenance_matches(path: Path, video: Path, audio: Path) -> bool:
     )
 
 
+def asr_models_identity(args: argparse.Namespace) -> dict[str, object]:
+    cfg = asr_config_for_command(args)
+    return {
+        "text": model_identity(Path(cfg.text_model).expanduser() if args.asr == "anime" else QWEN_ASR_MODEL),
+        "whisperseg": (
+            model_identity(Path(cfg.whisperseg_model).expanduser())
+            if cfg.vad_chunks and cfg.vad_backend == "whisperseg"
+            else None
+        ),
+        "forced_aligner": (
+            model_identity(QWEN_ALIGNER_MODEL)
+            if cfg.timestamp_mode != "vad_only"
+            else None
+        ),
+    }
+
+
 def asr_provenance(
     args: argparse.Namespace,
     audio: Path,
     ja_srt: Path | None = None,
     meta_output: Path | None = None,
+    *,
+    models: dict[str, object] | None = None,
 ) -> dict[str, object]:
     cfg = asr_config_for_command(args)
     payload: dict[str, object] = {
         "schema": MANIFEST_SCHEMA,
         "stage": "asr",
-        "processing_schema": "asr-scene-timestamps-5",
+        "processing_schema": QWEN_ASR_PROCESSING_SCHEMA if args.asr == "qwen" else "asr-scene-timestamps-5",
         "backend": args.asr,
         "settings": asdict(cfg),
         "input": hashed_output_identity(audio),
-        "models": {
-            "text": model_identity(Path(cfg.text_model) if args.asr == "anime" else QWEN_ASR_MODEL),
-            "whisperseg": (
-                model_identity(Path(cfg.whisperseg_model).expanduser())
-                if cfg.vad_chunks and cfg.vad_backend == "whisperseg"
-                else None
-            ),
-            "forced_aligner": (
-                model_identity(QWEN_ALIGNER_MODEL)
-                if cfg.timestamp_mode != "vad_only"
-                else None
-            ),
-        },
+        "models": dict(models) if models is not None else asr_models_identity(args),
     }
     if ja_srt is not None:
         payload["output"] = hashed_output_identity(ja_srt)
@@ -481,8 +583,9 @@ def write_asr_provenance(
     audio: Path,
     ja_srt: Path,
     meta_output: Path,
+    models: dict[str, object] | None = None,
 ) -> None:
-    atomic_write_json(path, asr_provenance(args, audio, ja_srt, meta_output))
+    atomic_write_json(path, asr_provenance(args, audio, ja_srt, meta_output, models=models))
 
 
 def asr_provenance_matches(
@@ -524,6 +627,8 @@ def cleanup_intermediate_files(policy: str, audio: Path, ja_srt: Path, simplifie
             ja_srt,
             ja_srt.with_suffix(ja_srt.suffix + ".meta.json"),
             asr_manifest_path(ja_srt),
+            ja_srt.with_suffix(".frames.json"),
+            ja_srt.with_suffix(".anime-text.json"),
         ))
 
     removed: list[Path] = []
@@ -550,6 +655,38 @@ def _path_key(path: Path, *, case_insensitive: bool | None = None) -> str:
     return value.casefold() if case_insensitive else value
 
 
+def job_output_language(args: argparse.Namespace) -> str:
+    return "ja" if getattr(args, "japanese_only", False) else getattr(
+        args, "target_language", TargetLanguage.SIMPLIFIED_CHINESE.value,
+    )
+
+
+def subtitle_output_paths(output: Path, args: argparse.Namespace) -> dict[str, Path]:
+    if getattr(args, "japanese_only", False):
+        return {"ja_srt": output}
+    paths = {"srt": output}
+    if getattr(args, "bilingual", False):
+        paths["ass"] = output.with_suffix(".ass")
+    if getattr(args, "output_japanese", False):
+        target = getattr(args, "target_language", TargetLanguage.SIMPLIFIED_CHINESE.value)
+        stem = output.stem.removesuffix(output_language_suffix(target)) or output.stem
+        paths["ja_srt"] = output.with_name(f"{stem}.ja.srt")
+    return paths
+
+
+def subtitle_copy_paths(
+    video: Path, subtitles: dict[str, Path], args: argparse.Namespace,
+) -> dict[str, tuple[Path, Path]]:
+    if getattr(args, "no_copy_to_video_dir", False):
+        return {}
+    sources = {}
+    if "srt" in subtitles:
+        sources["copy"] = subtitles.get("ass", subtitles["srt"])
+    if "ja_srt" in subtitles:
+        sources["copy_ja"] = subtitles["ja_srt"]
+    return {key: (path, video.parent / path.name) for key, path in sources.items()}
+
+
 def job_artifact_paths(
     job: VideoJob,
     args: argparse.Namespace,
@@ -557,7 +694,7 @@ def job_artifact_paths(
     """All paths a job may read, create, replace, or copy to."""
     stem = job.video.stem
     ja_srt = job.job_dir / f"{stem}.ja.srt"
-    target = getattr(args, "target_language", TargetLanguage.SIMPLIFIED_CHINESE.value)
+    target = job_output_language(args)
     translated_output = (
         job.job_dir / f"{stem}.zh-s.srt"
         if target == TargetLanguage.TRADITIONAL_CHINESE.value
@@ -576,16 +713,30 @@ def job_artifact_paths(
         "ASR metadata": ja_srt.with_suffix(ja_srt.suffix + ".meta.json"),
         "ASR metadata partial": ja_srt.with_suffix(ja_srt.suffix + ".meta.json.part"),
         "ASR manifest": asr_manifest_path(ja_srt),
-        "translation manifest": job.job_dir / f"{stem}.{target}.translation.json",
+        "ASR framing checkpoint": ja_srt.with_suffix(".frames.json"),
+        "quality stage checkpoint": job.job_dir / f"{stem}.{target}.quality-stage.json",
+        "final output checkpoint": job.job_dir / f"{stem}.{target}.finished.json",
+        "Anime text checkpoint": ja_srt.with_suffix(".anime-text.json"),
         "pipeline log": job.job_dir / "pipeline.log",
-        "quality report": job.job_dir / f"{stem}.quality.txt",
+        "quality report": quality_report_path(job.job_dir, stem, target),
     }
-    if getattr(args, "translator", "galtransl") in {"galtransl", "sakura"}:
-        paths["terminology report"] = translated_output.with_suffix(".terms.txt")
-    paths["translation review"] = translation_review_path(job.output)
-    if translated_output != job.output:
-        paths["intermediate translation review"] = translation_review_path(translated_output)
+    if target != "ja":
+        paths.update({
+            "ASS stage checkpoint": job.job_dir / f"{stem}.{target}.ass-stage.json",
+            "translation manifest": job.job_dir / f"{stem}.{target}.translation.json",
+            "raw translation": job.job_dir / f"{stem}.{target}.raw.srt",
+            "raw translation review": job.job_dir / f"{stem}.{target}.raw.review.json",
+            "raw translation terms": job.job_dir / f"{stem}.{target}.raw.terms.txt",
+            "raw translation checkpoint": job.job_dir / f"{stem}.{target}.raw.json",
+            "translation review": translation_review_path(job.output),
+        })
+        if getattr(args, "translator", "galtransl") in {"galtransl", "sakura"}:
+            paths["terminology report"] = translated_output.with_suffix(".terms.txt")
+        if translated_output != job.output:
+            paths["intermediate translation review"] = translation_review_path(translated_output)
     for label in ("audio manifest", "ASR manifest", "translation manifest"):
+        if label not in paths:
+            continue
         path = paths[label]
         paths[f"{label} partial"] = path.with_name(path.name + ".part")
     if translated_output != job.output:
@@ -593,13 +744,15 @@ def job_artifact_paths(
         paths["Simplified Chinese intermediate partial"] = translated_output.with_name(
             translated_output.name + ".part"
         )
-    if getattr(args, "bilingual", False):
-        paths["bilingual ASS"] = job.output.with_suffix(".ass")
-    if not getattr(args, "no_copy_to_video_dir", False):
-        source = job.output.with_suffix(".ass") if getattr(args, "bilingual", False) else job.output
-        destination = job.video.parent / source.name
+    subtitles = subtitle_output_paths(job.output, args)
+    if "ass" in subtitles:
+        paths["bilingual ASS"] = subtitles["ass"]
+    if "ja_srt" in subtitles and target != "ja":
+        paths["output Japanese SRT"] = subtitles["ja_srt"]
+    for key, (source, destination) in subtitle_copy_paths(job.video, subtitles, args).items():
         if destination != source:
-            paths["subtitle copied next to video"] = destination
+            label = "Japanese SRT copied next to video" if key == "copy_ja" else "subtitle copied next to video"
+            paths[label] = destination
     return paths
 
 
@@ -643,7 +796,10 @@ def validate_job_paths(
         ("event log", "event_log"),
         ("cancellation file", "cancel_file"),
         ("glossary file", "glossary"),
+        ("queue manifest", "queue_manifest"),
     ):
+        if attribute == "glossary" and getattr(args, "japanese_only", False):
+            continue
         path = getattr(args, attribute, None)
         if path is not None:
             controls[label] = Path(path).expanduser()
@@ -668,6 +824,7 @@ def extract_audio(
     reuse_existing: bool = False,
     log: JobLog | None = None,
     cancel_token: CancellationToken | None = None,
+    expected_source: dict[str, object] | None = None,
 ) -> bool:
     """Extract audio and return True, or return False when an existing WAV was reused."""
     audio.parent.mkdir(parents=True, exist_ok=True)
@@ -688,10 +845,20 @@ def extract_audio(
             log,
             cancel_token,
         )
+        if expected_source is not None:
+            with wave.open(str(partial), "rb") as wav:
+                frames = wav.getnframes()
+                if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2) or frames < 1:
+                    raise ValueError(f"Invalid extracted PCM audio: {video}")
+                wav.setpos(frames - 1)
+                if len(wav.readframes(1)) != 2:
+                    raise ValueError(f"Truncated extracted PCM audio: {video}")
+            if file_stat_identity(video) != expected_source:
+                raise RuntimeError(f"Source video changed during extraction: {video}")
+        partial.replace(audio)
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
-    partial.replace(audio)
     return True
 
 
@@ -769,7 +936,7 @@ def run_pipeline(
             except PipelineCancelled:
                 raise
             except Exception as exc:  # noqa: BLE001
-                if not continue_on_error:
+                if not continue_on_error or is_gpu_memory_error(exc):
                     raise
                 failures.append((job, exc))
     except BaseException:
@@ -808,7 +975,7 @@ def output_path_for(
     recursive: bool,
     target_language: str | TargetLanguage = TargetLanguage.SIMPLIFIED_CHINESE,
 ) -> Path:
-    suffix = f"{output_language_suffix(target_language)}.srt"
+    suffix = ".ja.srt" if target_language == "ja" else f"{output_language_suffix(target_language)}.srt"
     if input_path.is_dir():
         if recursive:
             relative = video.relative_to(input_path).with_suffix(suffix)
@@ -847,13 +1014,18 @@ def _anime_compat_overrides(args: argparse.Namespace) -> dict:
 
 
 def asr_config_for_command(args: argparse.Namespace) -> QwenAsrConfig | AnimeAsrConfig:
+    profile = VRAM_PROFILES.get(getattr(args, "vram_profile", None))
+    profile_overrides = {"batch_size": profile.asr_batch_size} if profile is not None else {}
     if args.asr == "anime":
         overrides = {
             "language": _asr_language(args),
             "min_cue_seconds": getattr(args, "min_cue_seconds", 0.3),
             "text_backend": "anime",
             **_anime_compat_overrides(args),
+            **profile_overrides,
         }
+        if profile is not None:
+            overrides["text_batch_size"] = 0
         return config_from_prefixed(
             args,
             AnimeAsrConfig,
@@ -869,6 +1041,7 @@ def asr_config_for_command(args: argparse.Namespace) -> QwenAsrConfig | AnimeAsr
             "language": _asr_language(args),
             "min_cue_seconds": getattr(args, "min_cue_seconds", 0.3),
             "text_backend": "qwen",
+            **profile_overrides,
         },
         none_means_default=True,
     )
@@ -912,21 +1085,12 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
         prefix=f"{args.asr}-",
         option_overrides={"min_cue_seconds": "--min-cue-seconds"},
     )
-    target = getattr(args, "target_language", TargetLanguage.SIMPLIFIED_CHINESE.value)
-    translator = getattr(args, "translator", "galtransl")
-    if translator not in {"sakura", "galtransl", "sugoi"}:
-        raise SystemExit("--translator must be one of: galtransl, sakura, sugoi")
-    if not translator_supports_target(translator, target):
-        raise SystemExit(
-            f"Translator '{translator}' does not support target language '{target}'."
-        )
-    if translator == "sugoi" and getattr(args, "context_size", None) is not None:
-        raise SystemExit("--context-size is not supported by the Sugoi translator.")
-    if translator == "sugoi" and getattr(args, "glossary", None) is not None:
-        raise SystemExit("--glossary is not supported by the Sugoi translator.")
-    opencc_config = getattr(args, "opencc_config", DEFAULT_OPENCC_CONFIG)
-    if opencc_config not in OPENCC_CONFIGS:
-        raise SystemExit(f"--opencc-config must be one of: {', '.join(OPENCC_CONFIGS)}")
+    profile = getattr(args, "vram_profile", None)
+    japanese_only = getattr(args, "japanese_only", False)
+    translator = None if japanese_only else getattr(args, "translator", "galtransl")
+    if profile is not None and not profile_supports_models(profile, args.asr, translator):
+        raise SystemExit("Qwen ASR requires the 12 GiB profile or above." if japanese_only
+                         else "VRAM profiles below 12 GiB require Anime Whisper and GalTransl 7B.")
     if args.asr == "qwen":
         cfg = asr_cfg
         if (
@@ -939,7 +1103,21 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
                 "Use --qwen-whisperseg-context-mode none, or use "
                 "--qwen-timestamp-mode aligner_fallback for long-context Qwen recognition."
             )
+    if japanese_only:
+        return
 
+    target = job_output_language(args)
+    if translator not in {"sakura", "galtransl", "sugoi"}:
+        raise SystemExit("--translator must be one of: galtransl, sakura, sugoi")
+    if not translator_supports_target(translator, target):
+        raise SystemExit(f"Translator '{translator}' does not support target language '{target}'.")
+    if translator == "sugoi" and getattr(args, "context_size", None) is not None:
+        raise SystemExit("--context-size is not supported by the Sugoi translator.")
+    if translator == "sugoi" and getattr(args, "glossary", None) is not None:
+        raise SystemExit("--glossary is not supported by the Sugoi translator.")
+    opencc_config = getattr(args, "opencc_config", DEFAULT_OPENCC_CONFIG)
+    if opencc_config not in OPENCC_CONFIGS:
+        raise SystemExit(f"--opencc-config must be one of: {', '.join(OPENCC_CONFIGS)}")
     settings = resolve_translation_settings(
         translator,
         target,
@@ -963,6 +1141,8 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
         translate_cfg = SakuraTranslateConfig(context_size=settings.context_size, **common)
     raise_for_config_issues(validate_translation_config(translate_cfg))
 
+    if not getattr(args, "bilingual", True):
+        return
     bilingual_cfg = config_from_prefixed(
         args,
         BilingualAssConfig,
@@ -1031,6 +1211,12 @@ def build_translate_command(args: argparse.Namespace, input_srt: Path, output_sr
         command.extend(("--seed", str(args.translate_seed)))
     if getattr(args, "translate_flash_attn", False):
         command.append("--flash-attn")
+    profile = VRAM_PROFILES.get(getattr(args, "vram_profile", None))
+    if profile is not None:
+        if profile.translation_gpu_layers is not None:
+            command.extend(("--n-gpu-layers", str(profile.translation_gpu_layers)))
+        if profile.translation_ubatch is not None:
+            command.extend(("--n-ubatch", str(profile.translation_ubatch)))
     if args.translator in ("galtransl", "sakura"):
         if getattr(args, "glossary", None) is not None:
             command.extend(("--glossary", str(Path(args.glossary).expanduser())))
@@ -1068,7 +1254,7 @@ def build_bilingual_command(args: argparse.Namespace, zh_srt: Path, ja_srt: Path
 def build_quality_command(
     args: argparse.Namespace,
     ja_srt: Path,
-    zh_srt: Path,
+    zh_srt: Path | None,
     audio: Path,
     output: Path,
     metrics_jsonl: Path,
@@ -1091,10 +1277,6 @@ def build_quality_command(
         str(QUALITY_REPORT_SCRIPT),
         "--ja-srt",
         str(ja_srt),
-        "--target-srt",
-        str(zh_srt),
-        "--target-language",
-        getattr(args, "target_language", TargetLanguage.SIMPLIFIED_CHINESE.value),
         "--audio",
         str(audio),
         "--output",
@@ -1106,6 +1288,8 @@ def build_quality_command(
         metrics_label,
         *config_to_cli_args(cfg),
     ]
+    if zh_srt is not None:
+        command.extend(("--target-srt", str(zh_srt), "--target-language", job_output_language(args)))
     if qwen_metadata is not None:
         command.extend(["--qwen-metadata", str(qwen_metadata)])
     return command
@@ -1134,6 +1318,8 @@ def run_stage_command(
     job_total: int,
     post_commands: Iterable[list[str]] = (),
     progress_total: int | None = None,
+    translation_session: StagedTranslation | None = None,
+    emit_completed: bool = True,
 ) -> None:
     fields = _stage_fields(video, job_index, job_total, stage)
     initial_status = {
@@ -1213,7 +1399,14 @@ def run_stage_command(
             )
 
     try:
-        run(command, log, cancel_token, report_output)
+        if translation_session is None:
+            run(command, log, cancel_token, report_output)
+        else:
+            def report_translation(line: str) -> None:
+                log.print(line)
+                report_output(line)
+
+            translation_session.translate(command[2:], cancel_token, report_translation)
         for post_command in post_commands:
             run(post_command, log, cancel_token)
     except PipelineCancelled:
@@ -1222,7 +1415,8 @@ def run_stage_command(
     except Exception as exc:
         events.emit("stage_failed", error=str(exc), **fields)
         raise
-    events.emit("stage_completed", **fields)
+    if emit_completed:
+        events.emit("stage_completed", **fields)
 
 
 def process_video(
@@ -1236,6 +1430,7 @@ def process_video(
     cancel_token: CancellationToken | None = None,
     job_index: int = 1,
     job_total: int = 1,
+    asr_prepared: bool = False,
 ) -> Path | None:
     events = events or EventWriter()
     cancel_token = cancel_token or CancellationToken()
@@ -1254,6 +1449,7 @@ def process_video(
             cancel_token=cancel_token,
             job_index=job_index,
             job_total=job_total,
+            asr_prepared=asr_prepared,
         )
         log.print(f"=== {datetime.now():%Y-%m-%d %H:%M:%S} done {video.name} ===")
         return terms_report
@@ -1265,6 +1461,50 @@ def process_video(
         raise
     finally:
         log.close()
+
+
+def process_asr_stage(
+    args: argparse.Namespace,
+    video: Path,
+    audio: Path,
+    ja_srt: Path,
+    log: JobLog,
+    events: EventWriter,
+    cancel_token: CancellationToken,
+    job_index: int,
+    job_total: int,
+) -> None:
+    cancel_token.raise_if_cancelled()
+    ja_meta = ja_srt.with_suffix(ja_srt.suffix + ".meta.json")
+    asr_manifest = asr_manifest_path(ja_srt)
+    transcribe_command = build_qwen_command(args, audio, ja_srt, ja_meta)
+    if (
+        args.resume
+        and asr_provenance_matches(asr_manifest, args, audio, ja_srt, ja_meta)
+    ):
+        log.print(f"Resume: skipping transcription, reusing {ja_srt}")
+        events.emit("stage_skipped", reason="resume", **_stage_fields(video, job_index, job_total, "asr"))
+    else:
+        check_profile_memory(args, "asr", cancel_token)
+        asr_manifest.unlink(missing_ok=True)
+        try:
+            models = asr_models_identity(args)
+        except OSError:
+            models = None
+        run_stage_command(
+            "asr",
+            transcribe_command,
+            log,
+            events,
+            cancel_token,
+            video,
+            job_index,
+            job_total,
+        )
+        if models is None:
+            write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta)
+        else:
+            write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta, models)
 
 
 def process_video_stages(
@@ -1279,6 +1519,7 @@ def process_video_stages(
     cancel_token: CancellationToken | None = None,
     job_index: int = 1,
     job_total: int = 1,
+    asr_prepared: bool = False,
 ) -> Path | None:
     events = events or EventWriter()
     cancel_token = cancel_token or CancellationToken()
@@ -1286,33 +1527,40 @@ def process_video_stages(
     log.print(f"\n==> Processing {video}")
     output.parent.mkdir(parents=True, exist_ok=True)
     ja_srt = job_dir / f"{video.stem}.ja.srt"
-    ja_meta = ja_srt.with_suffix(ja_srt.suffix + ".meta.json")
-    asr_manifest = asr_manifest_path(ja_srt)
-    translate_input_srt = ja_srt
+
+    if not asr_prepared:
+        process_asr_stage(args, video, audio, ja_srt, log, events, cancel_token, job_index, job_total)
+
+    terms_report = None
+    if getattr(args, "japanese_only", False):
+        events.emit("stage_skipped", reason="disabled", **_stage_fields(video, job_index, job_total, "translate"))
+    else:
+        terms_report = process_translation_stage(
+            args, video, output, job_dir, ja_srt, log,
+            events, cancel_token, job_index, job_total,
+        )
+    process_output_stages(args, video, output, job_dir, audio, ja_srt, log,
+                          events, cancel_token, job_index, job_total, asr_prepared)
+    return terms_report
+
+
+def process_translation_stage(
+    args: argparse.Namespace,
+    video: Path,
+    output: Path,
+    job_dir: Path,
+    translate_input_srt: Path,
+    log: JobLog,
+    events: EventWriter,
+    cancel_token: CancellationToken,
+    job_index: int,
+    job_total: int,
+    translation_session: StagedTranslation | None = None,
+) -> Path | None:
+    cancel_token.raise_if_cancelled()
+    output.parent.mkdir(parents=True, exist_ok=True)
     target_language = getattr(args, "target_language", TargetLanguage.SIMPLIFIED_CHINESE.value)
     translation_manifest = job_dir / f"{video.stem}.{target_language}.translation.json"
-
-    transcribe_command = build_qwen_command(args, audio, ja_srt, ja_meta)
-    if (
-        args.resume
-        and asr_provenance_matches(asr_manifest, args, audio, ja_srt, ja_meta)
-    ):
-        log.print(f"Resume: skipping transcription, reusing {ja_srt}")
-        events.emit("stage_skipped", reason="resume", **_stage_fields(video, job_index, job_total, "asr"))
-    else:
-        asr_manifest.unlink(missing_ok=True)
-        run_stage_command(
-            "asr",
-            transcribe_command,
-            log,
-            events,
-            cancel_token,
-            video,
-            job_index,
-            job_total,
-        )
-        write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta)
-
     # Traditional Chinese is deliberately derived from the Chinese translator's
     # Simplified output. Keep that intermediate in the job directory, then convert
     # cue text with generic OpenCC s2t before wrapping/ASS generation.
@@ -1334,6 +1582,33 @@ def process_video_stages(
     translator = getattr(args, "translator", "galtransl")
     terms_path = translated_output.with_suffix(".terms.txt") if translator in ("galtransl", "sakura") else None
     terms_report = None
+    staged = getattr(args, "queue_manifest", None) is not None
+    raw_path = job_dir / f"{video.stem}.{target_language}.raw.srt"
+    raw_review = translation_review_path(raw_path)
+    raw_terms = raw_path.with_suffix(".terms.txt")
+    raw_manifest = raw_path.with_suffix(".json")
+    raw_identity = None
+    raw_record = None
+    if staged:
+        raw_identity = translation_provenance(
+            args, translate_input_srt, glossary_identity=getattr(args, "queue_glossary_identity", None),
+        )
+        raw_identity.pop("display_wrap_max_chars", None)
+        raw_identity.pop("opencc_config", None)
+        if args.resume:
+            try:
+                candidate = read_json_object(raw_manifest)
+                if (candidate and candidate.get("key") == raw_identity
+                        and candidate.get("clean") is True
+                        and output_identity_matches(raw_path, candidate.get("srt"))
+                        and output_identity_matches(raw_review, candidate.get("review"))
+                        and (candidate.get("terms") is None
+                             or output_identity_matches(raw_terms, candidate["terms"]))):
+                    raw_record = candidate
+            except (OSError, ValueError):
+                pass
+    translate_fields = _stage_fields(video, job_index, job_total, "translate")
+    deferred_translate_event: str | None = None
     if (
         args.resume
         and translation_is_complete(output, translate_input_srt)
@@ -1343,7 +1618,7 @@ def process_video_stages(
         )
     ):
         log.print(f"Resume: skipping translation, reusing {output}")
-        events.emit("stage_skipped", reason="resume", **_stage_fields(video, job_index, job_total, "translate"))
+        events.emit("stage_skipped", reason="resume", **translate_fields)
         translation_ran = False
         if terms_path is not None:
             saved_report = (read_json_object(translation_manifest) or {}).get("terms_report")
@@ -1352,14 +1627,43 @@ def process_video_stages(
                     terms_report = terms_path
             except OSError:
                 pass
+    elif raw_record is not None:
+        deferred_translate_event = "stage_skipped"
+        try:
+            cancel_token.raise_if_cancelled()
+            translation_manifest.unlink(missing_ok=True)
+            atomic_copy_file(raw_path, translated_output)
+            atomic_copy_file(raw_review, translation_review_path(translated_output))
+            if terms_path is not None and raw_record.get("terms") is not None:
+                atomic_copy_file(raw_terms, terms_path)
+                terms_report = terms_path
+            for command in translate_post_commands:
+                run(command, log, cancel_token)
+        except PipelineCancelled:
+            events.emit("stage_cancelled", **translate_fields)
+            raise
+        except Exception as exc:
+            events.emit("stage_failed", error=str(exc), **translate_fields)
+            raise
+        glossary_identity = getattr(args, "queue_glossary_identity", None)
+        translation_ran = True
+        log.print(f"Resume: reusing verified raw translation {raw_path}")
     else:
+        source_cue_count = srt_cue_count(translate_input_srt)
+        if (getattr(args, "vram_profile", None) is not None and source_cue_count
+                and (translation_session is None or translation_session.model is None)):
+            check_profile_memory(args, "translate", cancel_token)
         translation_manifest.unlink(missing_ok=True)
+        deferred_translate_event = "stage_completed"
         with ExitStack() as stack:
             translate_args = args
             if getattr(args, "translator", "galtransl") != "sugoi" and getattr(args, "glossary", None) is not None:
-                snapshot, glossary_identity = stack.enter_context(
-                    snapshot_glossary_file(Path(args.glossary), job_dir)
-                )
+                snapshot = getattr(args, "queue_glossary_snapshot", None)
+                glossary_identity = getattr(args, "queue_glossary_identity", None)
+                if snapshot is None:
+                    snapshot, glossary_identity = stack.enter_context(
+                        snapshot_glossary_file(Path(args.glossary), job_dir)
+                    )
                 translate_args = argparse.Namespace(**vars(args))
                 translate_args.glossary = snapshot
             translate_command = build_translate_command(translate_args, translate_input_srt, translated_output)
@@ -1368,105 +1672,353 @@ def process_video_stages(
                 report_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix=".terms-", dir=job_dir))
                 staged_report = Path(report_dir) / "report.txt"
                 translate_command.extend(("--terms-report", str(staged_report)))
+            staged_output = None
+            if getattr(args, "queue_manifest", None) is not None:
+                # Keep the previous output until the new translation has finished.
+                translated_output.parent.mkdir(parents=True, exist_ok=True)
+                temporary = stack.enter_context(tempfile.TemporaryDirectory(
+                    prefix=".translate-", dir=translated_output.parent,
+                ))
+                staged_output = Path(temporary) / translated_output.name
+                translate_command[translate_command.index("--output") + 1] = str(staged_output)
             run_stage_command(
                 "translate", translate_command, log, events, cancel_token, video, job_index, job_total,
-                post_commands=translate_post_commands,
-                progress_total=srt_cue_count(translate_input_srt),
+                post_commands=translate_post_commands if staged_output is None else (),
+                progress_total=source_cue_count,
+                translation_session=translation_session,
+                emit_completed=False,
             )
-            if terms_path is not None and staged_report is not None and staged_report.is_file():
-                atomic_copy_file(staged_report, terms_path)
-                terms_report = terms_path
-                log.print(f"Terminology report: {terms_report}")
+            try:
+                if staged_output is not None:
+                    if not staged_output.is_file() or srt_cue_count(staged_output) != source_cue_count:
+                        raise ValueError("Translation did not preserve the Japanese subtitle count")
+                    cancel_token.raise_if_cancelled()
+                    staged_review = translation_review_path(staged_output)
+                    review_content = read_json_object(staged_review)
+                    if review_content is not None and raw_identity is not None:
+                        raw_manifest.unlink(missing_ok=True)
+                        atomic_copy_file(staged_output, raw_path)
+                        atomic_copy_file(staged_review, raw_review)
+                        raw_terms_identity = None
+                        if staged_report is not None and staged_report.is_file():
+                            atomic_copy_file(staged_report, raw_terms)
+                            raw_terms_identity = hashed_output_identity(raw_terms)
+                        atomic_write_json(raw_manifest, {
+                            "key": raw_identity, "srt": hashed_output_identity(raw_path),
+                            "review": hashed_output_identity(raw_review), "terms": raw_terms_identity,
+                            "clean": review_content.get("review_count") == 0,
+                        })
+                    staged_output.replace(translated_output)
+                    staged_review = translation_review_path(staged_output)
+                    if staged_review.is_file():
+                        staged_review.replace(translation_review_path(translated_output))
+                    else:
+                        translation_review_path(translated_output).unlink(missing_ok=True)
+                    for command in translate_post_commands:
+                        run(command, log, cancel_token)
+                if terms_path is not None and staged_report is not None and staged_report.is_file():
+                    atomic_copy_file(staged_report, terms_path)
+                    terms_report = terms_path
+                    log.print(f"Terminology report: {terms_report}")
+            except PipelineCancelled:
+                events.emit("stage_cancelled", **translate_fields)
+                raise
+            except Exception as exc:
+                events.emit("stage_failed", error=str(exc), **translate_fields)
+                raise
         translation_ran = True
 
-    wrap_max_chars = resolve_translation_settings(
-        getattr(args, "translator", "galtransl"),
-        target_language,
-        context_size=getattr(args, "context_size", None),
-        batch_size=getattr(args, "translate_batch_size", None),
-        wrap_chars=getattr(args, "display_wrap_max_chars", None),
-    ).wrap_chars
-    wrapped = (
-        wrap_srt_display_file(output, wrap_max_chars, target_language)
-        if translation_ran
-        else 0
-    )
-    if wrapped:
-        log.print(
-            f"Display wrapping: {wrapped} cues split for display "
-            f"(preferred_max_chars={wrap_max_chars})"
+    try:
+        wrap_max_chars = resolve_translation_settings(
+            getattr(args, "translator", "galtransl"),
+            target_language,
+            context_size=getattr(args, "context_size", None),
+            batch_size=getattr(args, "translate_batch_size", None),
+            wrap_chars=getattr(args, "display_wrap_max_chars", None),
+        ).wrap_chars
+        wrapped = (
+            wrap_srt_display_file(output, wrap_max_chars, target_language)
+            if translation_ran
+            else 0
         )
-    if target_language == TargetLanguage.ENGLISH.value:
-        overlong = count_overlong_srt_lines(output, wrap_max_chars)
-        if overlong:
+        if wrapped:
             log.print(
-                f"Display warning: {overlong} English cues cannot fit within "
-                f"two lines of {wrap_max_chars} characters; kept as balanced two-line subtitles."
+                f"Display wrapping: {wrapped} cues split for display "
+                f"(preferred_max_chars={wrap_max_chars})"
             )
-    review_source = translated_output if translation_ran else output
-    review = read_json_object(translation_review_path(review_source)) or {}
-    review_count = int(review.get("review_count", 0))
-    if review_source != output and review:
+        if target_language == TargetLanguage.ENGLISH.value:
+            overlong = count_overlong_srt_lines(output, wrap_max_chars)
+            if overlong:
+                log.print(
+                    f"Display warning: {overlong} English cues cannot fit within "
+                    f"two lines of {wrap_max_chars} characters; kept as balanced two-line subtitles."
+                )
+        review_source = translated_output if translation_ran else output
+        review = read_json_object(translation_review_path(review_source)) or {}
+        review_count = int(review.get("review_count", 0))
+        if review_source != output and review:
+            if review_count:
+                from opencc import OpenCC
+                converter = OpenCC(opencc_config)
+                for cue in review.get("cues", []):
+                    if isinstance(cue.get("output"), str):
+                        cue["output"] = converter.convert(cue["output"])
+            atomic_write_json(translation_review_path(output), review)
         if review_count:
-            from opencc import OpenCC
-            converter = OpenCC(opencc_config)
-            for cue in review.get("cues", []):
-                if isinstance(cue.get("output"), str):
-                    cue["output"] = converter.convert(cue["output"])
-        atomic_write_json(translation_review_path(output), review)
-    if review_count:
-        translation_manifest.unlink(missing_ok=True)
-        log.print(f"Translation needs review: {review_count} cues; {translation_review_path(output)}")
-        events.emit("stage_warning", review_count=review_count, report=translation_review_path(output),
-                    **_stage_fields(video, job_index, job_total, "translate"))
-    elif translation_ran:
-        write_translation_provenance(
-            translation_manifest,
-            args,
-            translate_input_srt,
-            output,
-            glossary_identity=glossary_identity,
-            terms_report=terms_report,
-        )
+            translation_manifest.unlink(missing_ok=True)
+            log.print(f"Translation needs review: {review_count} cues; {translation_review_path(output)}")
+            events.emit("stage_warning", review_count=review_count, report=translation_review_path(output),
+                        **translate_fields)
+        elif translation_ran:
+            write_translation_provenance(
+                translation_manifest,
+                args,
+                translate_input_srt,
+                output,
+                glossary_identity=glossary_identity,
+                terms_report=terms_report,
+            )
+    except PipelineCancelled:
+        if deferred_translate_event is not None:
+            events.emit("stage_cancelled", **translate_fields)
+        raise
+    except Exception as exc:
+        if deferred_translate_event is not None:
+            events.emit("stage_failed", error=str(exc), **translate_fields)
+        raise
 
-    bilingual_output: Path | None = None
-    if args.bilingual:
-        bilingual_output = output.with_suffix(".ass")
+    if deferred_translate_event == "stage_skipped":
+        events.emit("stage_skipped", reason="resume", **translate_fields)
+    elif deferred_translate_event == "stage_completed":
+        events.emit("stage_completed", **translate_fields)
+
+    return terms_report
+
+
+def quality_report_path(
+    job_dir: Path,
+    stem: str,
+    target_language: str = TargetLanguage.SIMPLIFIED_CHINESE.value,
+) -> Path:
+    if target_language == TargetLanguage.SIMPLIFIED_CHINESE.value:
+        return job_dir / f"{stem}.quality.txt"
+    return job_dir / f"{stem}.{target_language}.quality.txt"
+
+
+def finished_job_key(
+    args: argparse.Namespace,
+    job: VideoJob,
+    *,
+    asr_models: dict[str, object] | None = None,
+) -> dict:
+    runtime_only = {
+        "config", "input", "output", "print_config", "continue_on_error",
+        "queue_manifest", "queue_parent_pid", "event_log", "cancel_file",
+        "extract_workers", "resume", "reuse_asr_models", "reuse_translation_model",
+        "queue_glossary_snapshot", "queue_glossary_identity",
+    }
+    settings = {
+        key: str(value) if isinstance(value, Path) else value
+        for key, value in vars(args).items()
+        if key not in runtime_only
+    }
+    japanese_only = getattr(args, "japanese_only", False)
+    if japanese_only:
+        settings = {
+            key: value for key, value in settings.items()
+            if not key.startswith(("translate", "bilingual")) and key not in {
+                "target_language", "context_size", "display_wrap_max_chars", "lead_out_seconds",
+                "min_display_seconds", "glossary", "no_glossary", "opencc_config",
+                "colour_by_speaker", "gender_confidence", "output_japanese",
+            }
+        }
+    else:
+        settings.pop("japanese_only", None)
+    if not settings.get("output_japanese"):
+        settings.pop("output_japanese", None)
+    profile = VRAM_PROFILES.get(settings.pop("vram_profile", None))
+    if profile is not None:
+        batch_key = f"{args.asr}_batch_size"
+        # Anime's default is represented as None by the top-level parser.
+        settings[batch_key] = None if args.asr == "anime" and profile.asr_batch_size == 24 else profile.asr_batch_size
+        if settings.get("anime_text_batch_size") is not None:
+            settings["anime_text_batch_size"] = None
+        if not japanese_only and profile.translation_gpu_layers is not None:
+            settings["translation_gpu_layers"] = profile.translation_gpu_layers
+        if not japanese_only and profile.translation_ubatch is not None:
+            settings["translation_ubatch"] = profile.translation_ubatch
+    source = file_stat_identity(job.video)
+    asr_config = asr_config_for_command(args)
+
+    def _identity_for(path: Path) -> dict[str, object] | None:
+        return model_identity(path) if path.exists() else None
+
+    models: list[dict[str, object] | None] = [] if japanese_only else [_identity_for(translate_backend(args)[1])]
+    text_path = Path(asr_config.text_model).expanduser() if args.asr == "anime" else QWEN_ASR_MODEL
+    models.append(
+        asr_models["text"] if asr_models is not None and "text" in asr_models else _identity_for(text_path)
+    )
+    if asr_config.timestamp_mode != "vad_only":
+        models.append(
+            asr_models["forced_aligner"]
+            if asr_models is not None and "forced_aligner" in asr_models
+            else _identity_for(QWEN_ALIGNER_MODEL)
+        )
+    if asr_config.vad_chunks:
+        ws_path = Path(asr_config.whisperseg_model).expanduser()
+        models.append(
+            asr_models["whisperseg"]
+            if asr_models is not None and "whisperseg" in asr_models
+            else _identity_for(ws_path)
+        )
+    if not japanese_only and args.bilingual and args.colour_by_speaker:
+        models.append(_identity_for(PROJECT_ROOT / "models" / "voice-gender-classifier"))
+    glossary_identity = getattr(args, "queue_glossary_identity", None)
+    if not japanese_only and glossary_identity is None and getattr(args, "glossary", None) is not None and getattr(args, "translator", "galtransl") != "sugoi":
+        glossary_identity = hashed_output_identity(Path(args.glossary).expanduser())
+    key = {
+        "schema": 1, "source": source, "settings": settings,
+        "models": models,
+        "glossary": glossary_identity,
+    }
+    if args.asr == "qwen":
+        key["asr_processing_schema"] = QWEN_ASR_PROCESSING_SCHEMA
+    return key
+
+
+def finished_job_path(job: VideoJob, target_language: str = TargetLanguage.SIMPLIFIED_CHINESE.value) -> Path:
+    return job.job_dir / f"{job.video.stem}.{target_language}.finished.json"
+
+
+def process_output_stages(
+    args: argparse.Namespace,
+    video: Path,
+    output: Path,
+    job_dir: Path,
+    audio: Path,
+    ja_srt: Path,
+    log: JobLog,
+    events: EventWriter,
+    cancel_token: CancellationToken,
+    job_index: int,
+    job_total: int,
+    asr_prepared: bool,
+) -> None:
+    cancel_token.raise_if_cancelled()
+    translate_input_srt = ja_srt
+    target_language = job_output_language(args)
+    translated_output = (
+        job_dir / f"{video.stem}.zh-s.srt"
+        if target_language == TargetLanguage.TRADITIONAL_CHINESE.value else output
+    )
+    target_srt = None if target_language == "ja" else output
+    review_count = int((read_json_object(translation_review_path(output)) or {}).get("review_count", 0)) if target_srt else 0
+    subtitles = subtitle_output_paths(output, args)
+    def build_artifact(
+        stage: str,
+        command: list[str],
+        artifact: Path,
+        manifest: Path,
+        dependencies: list[Path],
+        *,
+        precomputed_inputs: list[dict[str, object]] | None = None,
+    ) -> None:
+        if not asr_prepared:
+            run_stage_command(stage, command, log, events, cancel_token, video, job_index, job_total)
+            return
+        inputs = (
+            precomputed_inputs
+            if precomputed_inputs is not None
+            else [hashed_output_identity(path) for path in dependencies if path.is_file()]
+        )
+        key = {"command": command, "inputs": inputs}
+        if args.resume:
+            try:
+                previous = read_json_object(manifest)
+                if previous and previous.get("key") == key and output_identity_matches(artifact, previous.get("artifact")):
+                    events.emit("stage_skipped", reason="resume", **_stage_fields(video, job_index, job_total, stage))
+                    return
+            except (OSError, ValueError):
+                pass
+        manifest.unlink(missing_ok=True)
+        run_stage_command(stage, command, log, events, cancel_token, video, job_index, job_total)
+        atomic_write_json(manifest, {"key": key, "artifact": hashed_output_identity(artifact)})
+
+    bilingual_output = subtitles.get("ass")
+    if bilingual_output is not None:
         bilingual_command = build_bilingual_command(args, output, translate_input_srt, bilingual_output, audio)
-        run_stage_command(
-            "ass", bilingual_command, log, events, cancel_token, video, job_index, job_total
+        dependencies = [output, ja_srt]
+        if getattr(args, "colour_by_speaker", False):
+            gender = PROJECT_ROOT / "models" / "voice-gender-classifier"
+            dependencies.extend((audio, gender / "model.safetensors", gender / "config.json"))
+        build_artifact(
+            "ass",
+            bilingual_command,
+            bilingual_output,
+            job_dir / f"{video.stem}.{target_language}.ass-stage.json",
+            dependencies,
         )
     else:
         events.emit("stage_skipped", reason="disabled", **_stage_fields(video, job_index, job_total, "ass"))
 
     if args.quality_report and not args.skip_quality_report:
-        report_path = job_dir / f"{video.stem}.quality.txt"
+        report_path = quality_report_path(job_dir, video.stem, target_language)
         qwen_metadata = ja_srt.with_suffix(ja_srt.suffix + ".meta.json")
         quality_command = build_quality_command(
             args,
             translate_input_srt,
-            output,
+            target_srt,
             audio,
             report_path,
             args.work_dir / "metrics.jsonl",
             video.stem,
             qwen_metadata,
         )
-        run_stage_command(
-            "quality", quality_command, log, events, cancel_token, video, job_index, job_total
+        dependencies = [ja_srt, qwen_metadata, audio]
+        if target_srt is not None:
+            dependencies.insert(0, target_srt)
+        quality_inputs: list[dict[str, object]] | None = None
+        if asr_prepared:
+            quality_inputs = [hashed_output_identity(path) for path in dependencies if path.is_file()]
+            hashes = [str(item["sha256"]) for item in quality_inputs]
+            metrics_key = hashlib.sha256(json.dumps([quality_command, hashes]).encode("utf-8")).hexdigest()
+            quality_command.extend(("--metrics-key", metrics_key))
+        build_artifact(
+            "quality",
+            quality_command,
+            report_path,
+            job_dir / f"{video.stem}.{target_language}.quality-stage.json",
+            dependencies,
+            precomputed_inputs=quality_inputs,
         )
         log.print(f"Quality report: {report_path}")
     else:
         events.emit("stage_skipped", reason="disabled", **_stage_fields(video, job_index, job_total, "quality"))
 
-    # In bilingual mode only the ASS is placed next to the video; otherwise the SRT is.
-    copied_to_video: Path | None = None
-    if not args.no_copy_to_video_dir:
-        source = bilingual_output if bilingual_output is not None else output
-        destination = video.parent / source.name
-        if destination != source:
-            atomic_copy_file(source, destination)
-        copied_to_video = destination
+    exported_ja = subtitles.get("ja_srt")
+    if exported_ja is not None:
+        cancel_token.raise_if_cancelled()
+        atomic_copy_file(ja_srt, exported_ja)
+        log.print(f"Japanese SRT: {exported_ja}")
+
+    copies = subtitle_copy_paths(video, subtitles, args)
+    if copies:
+        if asr_prepared:
+            source_record = read_json_object(audio_manifest_path(audio))
+            if source_record is None or file_stat_identity(video) != source_record.get("input"):
+                raise RuntimeError(f"Source video changed before copying subtitles: {video}")
+        for key, (source, destination) in copies.items():
+            if destination != source:
+                cancel_token.raise_if_cancelled()
+                same_contents = (asr_prepared and args.resume and destination.is_file()
+                                 and source.stat().st_size == destination.stat().st_size
+                                 and sha256_file(source) == sha256_file(destination))
+                if not same_contents:
+                    atomic_copy_file(source, destination)
+            label = "Japanese SRT" if key == "copy_ja" else (
+                "Bilingual ASS" if bilingual_output is not None else "Translated SRT"
+            )
+            log.print(f"{label} next to video: {destination}")
 
     cleanup_policy = effective_cleanup_policy(args)
     if review_count and cleanup_policy != "keep_all":
@@ -1481,6 +2033,12 @@ def process_video_stages(
         try:
             removed = cleanup_intermediate_files(cleanup_policy, audio, ja_srt,
                                                  translated_output if translated_output != output else None)
+            if target_srt is not None and asr_prepared and cleanup_policy == "final_only":
+                raw = job_dir / f"{video.stem}.{target_language}.raw.srt"
+                for path in (raw, translation_review_path(raw), raw.with_suffix(".terms.txt"), raw.with_suffix(".json")):
+                    if path.is_file():
+                        path.unlink()
+                        removed.append(path)
         except Exception as exc:
             events.emit("stage_failed", policy=cleanup_policy, error=str(exc), **cleanup_fields)
             raise
@@ -1489,14 +2047,51 @@ def process_video_stages(
     log.print(f"Wrote {output}")
     if bilingual_output is not None:
         log.print(f"Bilingual ASS: {bilingual_output}")
-    if copied_to_video is not None:
-        label = "Bilingual ASS" if bilingual_output is not None else "Translated SRT"
-        log.print(f"{label} next to video: {copied_to_video}")
     if ja_srt.exists():
         log.print(f"Intermediate Japanese SRT: {ja_srt}")
     else:
         log.print(f"Cleaned intermediate Japanese SRT: {ja_srt}")
-    return terms_report
+
+
+class QueueEvents(EventWriter):
+    def __init__(self, path: Path | None, run_id: str, task_ids: list[str]) -> None:
+        super().__init__(path)
+        self.run_id = run_id
+        self.task_ids = task_ids
+
+    def emit(self, event: str, **event_fields) -> None:
+        index = event_fields.get("job_index")
+        if index is not None:
+            event_fields["task_id"] = self.task_ids[index - 1]
+        super().emit(event, run_id=self.run_id, **event_fields)
+
+
+def read_queue_manifest(path: Path) -> tuple[str, list[str], list[Path]]:
+    try:
+        data = read_json_object(path)
+    except UnicodeError as exc:
+        raise SystemExit(f"Invalid UTF-8 queue manifest: {path}") from exc
+    if data is None or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        raise SystemExit(f"Invalid queue manifest: {path}")
+    run_id, tasks = data.get("run_id"), data.get("tasks")
+    if not isinstance(run_id, str) or not run_id or not isinstance(tasks, list) or not tasks:
+        raise SystemExit(f"Invalid queue manifest: {path}")
+    ids = []
+    videos = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            raise SystemExit(f"Invalid task in queue manifest: {path}")
+        task_id, video = task.get("task_id"), task.get("video")
+        if not isinstance(task_id, str) or not task_id or not isinstance(video, str) or not video:
+            raise SystemExit(f"Invalid task in queue manifest: {path}")
+        candidate = Path(video)
+        if "\0" in video or not candidate.is_absolute() or candidate.suffix.lower() not in VIDEO_EXTENSIONS:
+            raise SystemExit(f"Invalid video path in queue manifest: {candidate}")
+        ids.append(task_id)
+        videos.append(candidate.resolve())
+    if len(set(ids)) != len(ids) or len({_path_key(video) for video in videos}) != len(videos):
+        raise SystemExit("Queue manifest contains duplicate tasks or source paths")
+    return run_id, ids, videos
 
 
 def _early_config_path(argv: list[str]) -> Path | None:
@@ -1529,7 +2124,12 @@ def main() -> None:
         action="store_true",
         help="Print the effective configuration as TOML (after applying --config and CLI flags) and exit.",
     )
-    parser.add_argument("input", type=Path, help="Input video path or directory")
+    parser.add_argument("input", type=Path, nargs="?", help="Input video path or directory")
+    parser.add_argument("--queue-manifest", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--queue-parent-pid", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--reuse-asr-models", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--reuse-translation-model", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--extract-workers", type=int, choices=(1, 2), default=1, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help="Output translated SRT path for a single input video")
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "outputs", help="Output directory")
     parser.add_argument("--work-dir", type=Path, default=PROJECT_ROOT / "work")
@@ -1572,6 +2172,14 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Write a bilingual ASS (translated text on top, Japanese below) next to the translated SRT (default on)",
+    )
+    parser.add_argument(
+        "--output-japanese", action="store_true",
+        help="Also export the original Japanese subtitles as a .ja.srt file",
+    )
+    parser.add_argument(
+        "--japanese-only", action="store_true",
+        help="Export only Japanese SRT after transcription and alignment",
     )
     bilingual_defaults = BilingualAssConfig()
     parser.add_argument(
@@ -1621,6 +2229,10 @@ def main() -> None:
     )
     parser.add_argument("--translate-seed", type=int, help="Override the translator sampling seed")
     parser.add_argument("--translate-flash-attn", action="store_true", help="Enable llama.cpp flash attention")
+    parser.add_argument(
+        "--vram-profile", type=int, choices=tuple(VRAM_PROFILES),
+        help="Apply a GPU memory profile in GiB, overriding the ASR batch size",
+    )
     parser.add_argument(
         "--glossary",
         type=Path,
@@ -1791,6 +2403,18 @@ def main() -> None:
             raise SystemExit(f"Missing --config file: {config_path}")
         apply_config_file(parser, config_path)
     args = parser.parse_args()
+    if (args.input is None) == (args.queue_manifest is None):
+        parser.error("provide an input video/directory or a queue manifest")
+    if args.queue_manifest is not None and args.output is not None:
+        parser.error("--output is only for a single video")
+    if args.queue_manifest is None and args.reuse_asr_models:
+        parser.error("--reuse-asr-models requires a queue manifest")
+    if args.queue_manifest is None and args.reuse_translation_model:
+        parser.error("--reuse-translation-model requires a queue manifest")
+    if args.queue_manifest is None and args.extract_workers != 1:
+        parser.error("--extract-workers requires a queue manifest")
+    if args.queue_manifest is not None and os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     if args.bilingual_font is None:
         args.bilingual_font = (
@@ -1801,14 +2425,14 @@ def main() -> None:
     if args.print_config:
         # input/output are per-run IO arguments, not reusable configuration; a config
         # file cannot set the input positional anyway, so emitting them would mislead.
-        runtime_keys = {"config", "print_config", "input", "output", "event_log", "cancel_file"}
+        runtime_keys = {"config", "print_config", "input", "output", "event_log", "cancel_file", "queue_manifest", "extract_workers", "reuse_asr_models", "reuse_translation_model", "queue_parent_pid"}
         values = {k: v for k, v in vars(args).items() if k not in runtime_keys}
         sys.stdout.write(format_config_toml(values))
         return
 
     if args.keep_audio:
         print("Warning: --keep-audio is deprecated and has no effect (audio is kept by default).", flush=True)
-    if args.display_wrap_max_chars is not None and args.display_wrap_max_chars < 0:
+    if not args.japanese_only and args.display_wrap_max_chars is not None and args.display_wrap_max_chars < 0:
         raise SystemExit("--display-wrap-max-chars must be >= 0")
     effective_cleanup_policy(args)
     if shutil.which("ffmpeg") is None:
@@ -1828,47 +2452,47 @@ def main() -> None:
         if asr_cfg.timestamp_mode != "vad_only":
             require_file(QWEN_ALIGNER_MODEL, "Qwen3 forced aligner")
         require_file(QWEN_TRANSCRIBE_SCRIPT, "Qwen transcription script")
-    if args.translator == "sakura":
-        require_file(SAKURA_MODEL, "Sakura model")
-        require_file(SAKURA_TRANSLATE_SCRIPT, "Sakura translation script")
-    elif args.translator == "galtransl":
-        require_file(GALTRANSL_MODEL, "GalTransl model")
-        require_file(GALTRANSL_TRANSLATE_SCRIPT, "GalTransl translation script")
-    elif args.translator == "sugoi":
-        require_file(SUGOI_MODEL, "Sugoi model")
-        require_file(SUGOI_TRANSLATE_SCRIPT, "Sugoi translation script")
-    if args.target_language == TargetLanguage.TRADITIONAL_CHINESE.value:
-        require_file(OPENCC_SCRIPT, "OpenCC subtitle converter")
-        require_python_module("opencc", "OpenCC")
-    if args.glossary is not None:
-        glossary_path = args.glossary.expanduser().resolve()
-        require_file(glossary_path, "glossary file")
-        try:
-            load_glossary_file(glossary_path)
-        except (OSError, ValueError) as exc:
-            raise SystemExit(f"Invalid glossary file {glossary_path}: {exc}") from exc
-        args.glossary = glossary_path
-    require_file(QUALITY_REPORT_SCRIPT, "quality report script")
-    if args.bilingual:
-        require_file(BILINGUAL_SCRIPT, "bilingual ASS script")
+    target = job_output_language(args)
+    if not args.japanese_only:
+        translator_script, translator_model = translate_backend(args)
+        require_file(translator_model, f"{args.translator} model")
+        require_file(translator_script, f"{args.translator} translation script")
+        if target == TargetLanguage.TRADITIONAL_CHINESE.value:
+            require_file(OPENCC_SCRIPT, "OpenCC subtitle converter")
+            require_python_module("opencc", "OpenCC")
+        if args.glossary is not None:
+            glossary_path = args.glossary.expanduser().resolve()
+            require_file(glossary_path, "glossary file")
+            try:
+                load_glossary_file(glossary_path)
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f"Invalid glossary file {glossary_path}: {exc}") from exc
+            args.glossary = glossary_path
+        if args.bilingual:
+            require_file(BILINGUAL_SCRIPT, "bilingual ASS script")
+    if args.quality_report and not args.skip_quality_report:
+        require_file(QUALITY_REPORT_SCRIPT, "quality report script")
 
-    input_path = args.input.resolve()
-    videos = discover_videos(input_path, args.recursive)
-    if not videos:
-        raise SystemExit(f"No supported videos found in: {input_path}")
-    if input_path.is_dir() and args.output:
-        raise SystemExit("Use --output-dir for directory input; --output is only for a single video.")
-
-    # Smallest first: extraction time scales with file size, so the smallest video
-    # minimizes the unavoidable wait before the GPU can start on the first one.
-    videos.sort(key=lambda item: item.stat().st_size)
+    staged = args.queue_manifest is not None
+    if staged:
+        input_path = args.queue_manifest.resolve()
+        run_id, task_ids, videos = read_queue_manifest(input_path)
+    else:
+        input_path = args.input.resolve()
+        videos = discover_videos(input_path, args.recursive)
+        if not videos:
+            raise SystemExit(f"No supported videos found in: {input_path}")
+        if input_path.is_dir() and args.output:
+            raise SystemExit("Use --output-dir for directory input; --output is only for a single video.")
+        videos.sort(key=lambda item: item.stat().st_size)
 
     jobs: list[VideoJob] = []
     for index, video in enumerate(videos, start=1):
+        layout_root = video if staged else input_path
         output = args.output.resolve() if args.output else output_path_for(
-            video, input_path, args.output_dir, args.recursive, args.target_language
+            video, layout_root, args.output_dir, args.recursive, target
         )
-        job_dir = work_dir_for(video, input_path, args.work_dir, args.recursive)
+        job_dir = work_dir_for(video, layout_root, args.work_dir, args.recursive)
         jobs.append(VideoJob(index, video, output, job_dir, job_dir / f"{video.stem}.wav"))
 
     validate_job_paths(jobs, args, explicit_output=args.output is not None)
@@ -1878,19 +2502,63 @@ def main() -> None:
 
     reservations = [path for job in jobs for label, path in job_artifact_paths(job, args).items()
                     if label != "input video"]
-    reservations.extend(path for path in (args.event_log, args.cancel_file) if path is not None)
+    reservations.extend(path for path in (args.event_log, args.cancel_file, args.queue_manifest) if path is not None)
     # Hold reservations through extraction, child stages, copying and cleanup.
     # Writer locks use a separate namespace so stage subprocesses can write while
     # their parent owns the complete pipeline reservation.
-    with path_locks(reservations), EventWriter(args.event_log) as events:
+    with queue_process_guard(args.queue_parent_pid if staged else None, cancel_token), path_locks(reservations), (
+        QueueEvents(args.event_log, run_id, task_ids) if staged else EventWriter(args.event_log)
+    ) as events, ExitStack() as queue_resources:
         events.emit(
             "batch_started",
             job_total=total,
             input=input_path,
             asr=args.asr,
-            translator=args.translator,
-            target_language=args.target_language,
+            translator=None if args.japanese_only else args.translator,
+            target_language=target,
         )
+
+        translate_config = args
+        if staged and not args.japanese_only and args.glossary is not None and args.translator != "sugoi":
+            args.work_dir.mkdir(parents=True, exist_ok=True)
+            snapshot, identity = queue_resources.enter_context(
+                snapshot_glossary_file(args.glossary, args.work_dir)
+            )
+            translate_config = argparse.Namespace(**vars(args))
+            translate_config.queue_glossary_snapshot = snapshot
+            translate_config.queue_glossary_identity = identity
+
+        disk_reservations = 0
+        disk_lock = threading.Lock()
+
+        @contextmanager
+        def reserve_audio_space(job: VideoJob):
+            nonlocal disk_reservations
+            job.job_dir.mkdir(parents=True, exist_ok=True)
+            expected = 0
+            probe = shutil.which("ffprobe")
+            if probe:
+                try:
+                    result = subprocess.run(
+                        [probe, "-v", "error", "-show_entries", "format=duration",
+                         "-of", "default=noprint_wrappers=1:nokey=1", str(job.video)],
+                        capture_output=True, timeout=5, check=True,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    )
+                    seconds = float(result.stdout)
+                    expected = max(0, int(seconds * 32000))
+                except (subprocess.SubprocessError, OSError, ValueError, OverflowError):
+                    pass
+            with disk_lock:
+                free = shutil.disk_usage(job.job_dir).free
+                if free < disk_reservations + expected + 16 * 1024 * 1024:
+                    raise OSError(errno.ENOSPC, f"Not enough work disk space for extracted audio: {job.job_dir}")
+                disk_reservations += expected
+            try:
+                yield
+            finally:
+                with disk_lock:
+                    disk_reservations -= expected
 
         def extract(job: VideoJob) -> None:
             job_fields = {"video": job.video, "job_index": job.index, "job_total": total}
@@ -1899,25 +2567,39 @@ def main() -> None:
             events.emit("stage_started", **stage_fields)
             log = JobLog(job.job_dir / "pipeline.log")
             try:
+                initial_source = file_stat_identity(job.video) if staged else None
                 manifest = audio_manifest_path(job.audio)
                 resume_audio = (
                     args.resume
                     and audio_provenance_matches(manifest, job.video, job.audio)
                 )
-                if args.resume and not resume_audio:
+                if (args.resume or staged) and not resume_audio:
                     manifest.unlink(missing_ok=True)
-                extracted = extract_audio(
-                    job.video,
-                    job.audio,
-                    reuse_existing=(
-                        resume_audio
-                        or (args.reuse_existing_audio and not args.resume)
-                    ),
-                    log=log,
-                    cancel_token=cancel_token,
-                )
+                with ExitStack() as extraction_resources:
+                    if staged and not resume_audio:
+                        extraction_resources.enter_context(reserve_audio_space(job))
+                    extracted = extract_audio(
+                        job.video,
+                        job.audio,
+                        reuse_existing=(
+                            resume_audio
+                            or (not staged and args.reuse_existing_audio and not args.resume)
+                        ),
+                        log=log,
+                        cancel_token=cancel_token,
+                        expected_source=initial_source,
+                    )
                 if extracted:
-                    write_audio_provenance(manifest, job.video, job.audio)
+                    if initial_source is None:
+                        write_audio_provenance(manifest, job.video, job.audio)
+                    else:
+                        atomic_write_json(manifest, {
+                            "schema": MANIFEST_SCHEMA,
+                            "stage": "audio",
+                            "input": initial_source,
+                            "settings": FFMPEG_AUDIO_SETTINGS,
+                            "output": hashed_output_identity(job.audio),
+                        })
             except PipelineCancelled:
                 events.emit("stage_cancelled", **stage_fields)
                 events.emit("job_cancelled", **job_fields)
@@ -1935,53 +2617,297 @@ def main() -> None:
             finally:
                 log.close()
 
+        asr_session = StagedAsr(cancel_token) if args.reuse_asr_models else None
+        if asr_session is not None and args.asr == "qwen" and asr_cfg.stepdown:
+            print("Qwen step-down enabled: using per-video recognition.", flush=True)
+            asr_session = None
+        resumed_asr: set[int] = set()
+        asr_models_by_job: dict[int, dict[str, object]] = {}
+        shared_asr_models: dict[str, object] = {}
+
+        def prepare_asr(job: VideoJob) -> None:
+            ja_srt = job.job_dir / f"{job.video.stem}.ja.srt"
+            meta = ja_srt.with_suffix(".srt.meta.json")
+            manifest = asr_manifest_path(ja_srt)
+            log = JobLog(job.job_dir / "pipeline.log")
+            fields = {"video": job.video, "job_index": job.index, "job_total": total}
+            try:
+                if args.resume and asr_provenance_matches(manifest, args, job.audio, ja_srt, meta):
+                    stored_asr = read_json_object(manifest) or {}
+                    if isinstance(stored_asr.get("models"), dict):
+                        asr_models_by_job[job.index] = stored_asr["models"]
+                    resumed_asr.add(job.index)
+                    return
+                manifest.unlink(missing_ok=True)
+                events.emit("stage_started", status_key="speech_segments",
+                            **_stage_fields(job.video, job.index, total, "asr"))
+                models = asr_models_identity(args)
+                if asr_session.vad is None:
+                    if not shared_asr_models:
+                        check_profile_memory(args, "asr", cancel_token)
+                    shared_asr_models["whisperseg"] = models["whisperseg"]
+                elif "whisperseg" in shared_asr_models:
+                    models["whisperseg"] = shared_asr_models["whisperseg"]
+                asr_models_by_job[job.index] = models
+                identity = {"checkpoint_schema": 1, "asr": asr_provenance(args, job.audio, models=models)}
+                asr_session.prepare(
+                    job.index, build_qwen_command(args, job.audio, ja_srt, meta)[2:],
+                    log.print, identity=identity, resume=args.resume,
+                )
+            except PipelineCancelled:
+                events.emit("stage_cancelled", **_stage_fields(job.video, job.index, total, "asr"))
+                events.emit("job_cancelled", **fields)
+                raise
+            except Exception as exc:
+                events.emit("stage_failed", error=str(exc), **_stage_fields(job.video, job.index, total, "asr"))
+                events.emit("job_failed", error=str(exc), **fields)
+                raise
+            finally:
+                log.close()
+
+        def generate_asr_text(job: VideoJob) -> None:
+            if job.index in resumed_asr:
+                return
+            fields = {"video": job.video, "job_index": job.index, "job_total": total}
+            log = JobLog(job.job_dir / "pipeline.log")
+            try:
+                events.emit("stage_progress", progress=0.25, status_key="anime_loading",
+                            **_stage_fields(job.video, job.index, total, "asr"))
+                if asr_session.text_model is None:
+                    if "text" not in shared_asr_models:
+                        check_profile_memory(args, "asr", cancel_token)
+                    shared_asr_models["text"] = asr_models_identity(args)["text"]
+                if job.index in asr_models_by_job and "text" in shared_asr_models:
+                    asr_models_by_job[job.index]["text"] = shared_asr_models["text"]
+                    prepared = asr_session.prepared.get(job.index)
+                    if prepared is not None and isinstance(prepared.identity.get("asr"), dict):
+                        prepared.identity["asr"]["models"]["text"] = shared_asr_models["text"]
+                asr_session.generate_anime(job.index, log.print)
+            except PipelineCancelled:
+                events.emit("stage_cancelled", **_stage_fields(job.video, job.index, total, "asr"))
+                events.emit("job_cancelled", **fields)
+                raise
+            except Exception as exc:
+                events.emit("stage_failed", error=str(exc), **_stage_fields(job.video, job.index, total, "asr"))
+                events.emit("job_failed", error=str(exc), **fields)
+                raise
+            finally:
+                log.close()
+
+        def transcribe(job: VideoJob) -> None:
+            log = JobLog(job.job_dir / "pipeline.log")
+            try:
+                ja_srt = job.job_dir / f"{job.video.stem}.ja.srt"
+                if asr_session is None:
+                    process_asr_stage(args, job.video, job.audio, ja_srt, log, events,
+                                      cancel_token, job.index, total)
+                    stored_asr = read_json_object(asr_manifest_path(ja_srt)) or {}
+                    if isinstance(stored_asr.get("models"), dict):
+                        asr_models_by_job[job.index] = stored_asr["models"]
+                else:
+                    fields = _stage_fields(job.video, job.index, total, "asr")
+                    if job.index in resumed_asr:
+                        log.print(f"Resume: skipping transcription, reusing {ja_srt}")
+                        events.emit("stage_skipped", reason="resume", **fields)
+                        return
+                    events.emit("stage_progress", progress=0.70,
+                                status_key="asr_finalising" if args.asr == "anime" else "qwen_running",
+                                **fields)
+                    if asr_session.model is None:
+                        if "forced_aligner" not in shared_asr_models:
+                            check_profile_memory(args, "asr", cancel_token)
+                        current_models = asr_models_identity(args)
+                        if args.asr != "anime":
+                            shared_asr_models["text"] = current_models["text"]
+                        shared_asr_models["forced_aligner"] = current_models["forced_aligner"]
+                    used_models = asr_models_by_job.get(job.index)
+                    if used_models is not None:
+                        if args.asr != "anime" and "text" in shared_asr_models:
+                            used_models["text"] = shared_asr_models["text"]
+                        if "forced_aligner" in shared_asr_models:
+                            used_models["forced_aligner"] = shared_asr_models["forced_aligner"]
+                    asr_session.recognise(job.index, log.print)
+                    meta = ja_srt.with_suffix(".srt.meta.json")
+                    if used_models is None:
+                        write_asr_provenance(asr_manifest_path(ja_srt), args, job.audio, ja_srt, meta)
+                    else:
+                        write_asr_provenance(asr_manifest_path(ja_srt), args, job.audio, ja_srt, meta, used_models)
+                    events.emit("stage_completed", **fields)
+            except PipelineCancelled:
+                if asr_session is not None:
+                    events.emit("stage_cancelled", **_stage_fields(job.video, job.index, total, "asr"))
+                events.emit("job_cancelled", video=job.video, job_index=job.index, job_total=total)
+                raise
+            except Exception as exc:
+                if asr_session is not None:
+                    events.emit("stage_failed", error=str(exc), **_stage_fields(job.video, job.index, total, "asr"))
+                events.emit("job_failed", video=job.video, job_index=job.index,
+                            job_total=total, error=str(exc))
+                raise
+            finally:
+                log.close()
+
+        translation_session = (
+            StagedTranslation(args.translator) if args.reuse_translation_model and not args.japanese_only else None
+        )
+        terms_reports: dict[int, Path | None] = {}
+
+        def translate(job: VideoJob) -> None:
+            log = JobLog(job.job_dir / "pipeline.log")
+            try:
+                terms_reports[job.index] = process_translation_stage(
+                    translate_config, job.video, job.output, job.job_dir, job.job_dir / f"{job.video.stem}.ja.srt",
+                    log, events, cancel_token, job.index, total, translation_session,
+                )
+            except PipelineCancelled:
+                events.emit("job_cancelled", video=job.video, job_index=job.index, job_total=total)
+                raise
+            except Exception as exc:
+                events.emit("job_failed", video=job.video, job_index=job.index,
+                            job_total=total, error=str(exc))
+                raise
+            finally:
+                log.close()
+
         def process(job: VideoJob) -> None:
             job_fields = {"video": job.video, "job_index": job.index, "job_total": total}
             print(f"\n[{job.index}/{total}]", flush=True)
             try:
-                terms_report = process_video(
-                    args,
-                    job.video,
-                    job.output,
-                    job.job_dir,
-                    job.audio,
-                    events=events,
-                    cancel_token=cancel_token,
-                    job_index=job.index,
-                    job_total=total,
-                )
+                try:
+                    used_asr_models = asr_models_by_job.get(job.index)
+                    if used_asr_models is None and staged:
+                        stored_asr = read_json_object(asr_manifest_path(job.job_dir / f"{job.video.stem}.ja.srt")) or {}
+                        if isinstance(stored_asr.get("models"), dict):
+                            used_asr_models = stored_asr["models"]
+                    recorded_key = (
+                        finished_job_key(translate_config, job, asr_models=used_asr_models)
+                        if staged or args.japanese_only
+                        else None
+                    )
+                except OSError:
+                    recorded_key = None
+                if translation_session is None:
+                    terms_report = process_video(
+                        translate_config,
+                        job.video,
+                        job.output,
+                        job.job_dir,
+                        job.audio,
+                        events=events,
+                        cancel_token=cancel_token,
+                        job_index=job.index,
+                        job_total=total,
+                        asr_prepared=staged,
+                    )
+                else:
+                    log = JobLog(job.job_dir / "pipeline.log")
+                    try:
+                        process_output_stages(
+                            args, job.video, job.output, job.job_dir, job.audio,
+                            job.job_dir / f"{job.video.stem}.ja.srt", log,
+                            events, cancel_token, job.index, total, True,
+                        )
+                    finally:
+                        log.close()
+                    terms_report = terms_reports[job.index]
+                outputs = subtitle_output_paths(job.output, args)
+                review = {} if args.japanese_only else read_json_object(translation_review_path(job.output)) or {}
+                review_count = int(review.get("review_count", 0))
+                if review_count:
+                    outputs["review"] = translation_review_path(job.output)
+                if terms_report is not None:
+                    outputs["terms"] = terms_report
+                if recorded_key is not None:
+                    receipts = {name: hashed_output_identity(path) for name, path in outputs.items()}
+                    quality_path = quality_report_path(job.job_dir, job.video.stem, target)
+                    if args.quality_report and not args.skip_quality_report:
+                        receipts["quality"] = hashed_output_identity(quality_path)
+                    for name, (_, copied) in subtitle_copy_paths(job.video, outputs, args).items():
+                        receipts[name] = hashed_output_identity(copied)
+                    atomic_write_json(finished_job_path(job, target), {
+                        "key": recorded_key, "receipts": receipts,
+                        "outputs": {name: str(path) for name, path in outputs.items()},
+                        "review_count": review_count,
+                    })
+                cues = srt_cue_count(job.output) if args.japanese_only else None
+                events.emit("job_completed", outputs=outputs, review_count=review_count,
+                            no_japanese_cues=cues == 0 if cues is not None else None, **job_fields)
             except PipelineCancelled:
                 events.emit("job_cancelled", **job_fields)
                 raise
             except Exception as exc:
                 events.emit("job_failed", error=str(exc), **job_fields)
                 raise
+
+        pending_jobs = []
+        for job in jobs:
+            matched = False
+            if (staged or args.japanese_only) and args.resume:
+                try:
+                    record = read_json_object(finished_job_path(job, target))
+                    if record and record.get("key") == finished_job_key(translate_config, job):
+                        receipts = record["receipts"]
+                        outputs = record["outputs"]
+                        count = record["review_count"]
+                        subtitles = subtitle_output_paths(job.output, args)
+                        expected = {name: str(path) for name, path in subtitles.items()}
+                        if count:
+                            expected["review"] = str(translation_review_path(job.output))
+                        if "terms" in outputs:
+                            terms_base = (job.job_dir / f"{job.video.stem}.zh-s.srt"
+                                          if args.target_language == "zh-Hant" else job.output)
+                            expected["terms"] = str(terms_base.with_suffix(".terms.txt"))
+                        required = dict(expected)
+                        if args.quality_report and not args.skip_quality_report:
+                            required["quality"] = str(quality_report_path(job.job_dir, job.video.stem, target))
+                        for name, (_, copied) in subtitle_copy_paths(job.video, subtitles, args).items():
+                            required[name] = str(copied)
+                        matched = (
+                            type(count) is int and count >= 0 and (not args.japanese_only or count == 0) and outputs == expected
+                            and receipts.keys() == required.keys()
+                            and all(
+                                Path(receipts[name]["path"]) == Path(path)
+                                and output_identity_matches(Path(path), receipts[name])
+                                for name, path in required.items()
+                            )
+                        )
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    matched = False
+            if matched:
+                events.emit("job_completed", outputs=outputs, review_count=record["review_count"],
+                            no_japanese_cues=srt_cue_count(job.output) == 0 if args.japanese_only else None,
+                            video=job.video, job_index=job.index, job_total=total)
             else:
-                outputs = {"srt": job.output}
-                if args.bilingual:
-                    outputs["ass"] = job.output.with_suffix(".ass")
-                review = read_json_object(translation_review_path(job.output)) or {}
-                review_count = int(review.get("review_count", 0))
-                if review_count:
-                    outputs["review"] = translation_review_path(job.output)
-                if terms_report is not None:
-                    outputs["terms"] = terms_report
-                events.emit("job_completed", outputs=outputs, review_count=review_count, **job_fields)
+                pending_jobs.append(job)
 
         try:
-            failures = run_pipeline(
-                jobs,
-                extract,
-                process,
-                args.continue_on_error,
-                cancel_token=cancel_token,
-            )
+            if staged:
+                failures = run_staged_queue(
+                    pending_jobs, extract=extract, transcribe=transcribe, finish=process,
+                    extraction_workers=args.extract_workers, cancel_token=cancel_token,
+                    prepare_asr=prepare_asr if asr_session is not None else None,
+                    release_vad=asr_session.release_vad if asr_session is not None else None,
+                    generate_asr_text=generate_asr_text if asr_session is not None and args.asr == "anime" else None,
+                    release_asr_text=asr_session.release_text_model if asr_session is not None else None,
+                    release_asr=asr_session.close if asr_session is not None else None,
+                    translate=translate if translation_session is not None else None,
+                    release_translator=translation_session.close if translation_session is not None else None,
+                    can_continue=lambda exc: not isinstance(exc, (AsrSessionError, TranslationSessionError))
+                    and not is_gpu_memory_error(exc)
+                    and (not isinstance(exc, OSError) or (exc.errno not in (errno.ENOSPC, errno.EROFS)
+                         and getattr(exc, "winerror", None) not in (39, 112))),
+                )
+            else:
+                failures = run_pipeline(
+                    pending_jobs, extract, process, args.continue_on_error, cancel_token=cancel_token,
+                )
         except PipelineCancelled:
             events.emit("batch_cancelled", job_total=total)
             print("Pipeline cancelled.", flush=True)
             raise SystemExit(130)
         except BaseException as exc:
-            events.emit("batch_failed", job_total=total, error=str(exc))
+            events.emit("batch_failed", job_total=total, error=str(exc),
+                        error_key="gpu_memory" if isinstance(exc, Exception) and is_gpu_memory_error(exc) else None)
             raise
 
         failed = [(job.video, str(exc)) for job, exc in failures]

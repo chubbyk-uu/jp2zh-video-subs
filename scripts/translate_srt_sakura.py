@@ -150,8 +150,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    args = build_parser().parse_args()
+def load_model(args: argparse.Namespace) -> Llama:
+    return Llama(
+        model_path=str(args.model_path),
+        n_ctx=4096,
+        seed=args.seed,
+        flash_attn=args.flash_attn,
+        n_gpu_layers=args.n_gpu_layers,
+        verbose=False,
+    )
+
+
+def translate_file(args: argparse.Namespace, model_for_file=None, check_cancelled=None, report=print) -> None:
     raise_for_config_issues(
         validate_translation_config(config_from_namespace(args, SakuraTranslateConfig))
     )
@@ -168,14 +178,7 @@ def main() -> None:
 
     terms_report_path = args.terms_report if args.terms_report else args.output.with_suffix(".terms.txt")
 
-    llm = Llama(
-        model_path=str(args.model_path),
-        n_ctx=4096,
-        seed=args.seed,
-        flash_attn=args.flash_attn,
-        n_gpu_layers=args.n_gpu_layers,
-        verbose=False,
-    )
+    llm = (model_for_file or load_model)(args) if entries else None
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with atomic_text_writer(args.output) as f:
@@ -194,6 +197,8 @@ def main() -> None:
         duplicate_retries = 0
         duplicate_resolved = 0
         for index, entry in enumerate(entries):
+            if check_cancelled is not None:
+                check_cancelled()
             next_entry = entries[index + 1] if index + 1 < len(entries) else None
             if previous_end is not None and entry.start - previous_end > HISTORY_RESET_SECONDS:
                 history = []
@@ -240,15 +245,21 @@ def main() -> None:
                 history.append((source, translated))
             prev_source, prev_translated = source, translated
             previous_end = entry.end
-            print(f"{entry.index}: {translated}", flush=True)
+            report(f"{entry.index}: {translated}")
+        if check_cancelled is not None:
+            check_cancelled()
 
     write_translation_review(args.output, review_rows)
-    print(f"Translation cache hits: {cache_hits}/{len(entries)}")
-    print(f"Adjacent duplicate retries resolved: {duplicate_resolved}/{duplicate_retries}")
-    print(f"Wrote {args.output}")
+    report(f"Translation cache hits: {cache_hits}/{len(entries)}")
+    report(f"Adjacent duplicate retries resolved: {duplicate_resolved}/{duplicate_retries}")
+    report(f"Wrote {args.output}")
     if not args.no_terms_report and glossary:
         write_terms_report(terms_report_path, term_issue_rows)
-        print(f"Terminology report: {terms_report_path}")
+        report(f"Terminology report: {terms_report_path}")
+
+
+def main() -> None:
+    translate_file(build_parser().parse_args(), report=lambda line: print(line, flush=True))
 
 
 if __name__ == "__main__":

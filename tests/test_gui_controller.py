@@ -300,3 +300,132 @@ def test_final_unterminated_event_applied_after_split_utf8(tmp_path):
     controller._read_events(final=True)
     assert task.review_count == 3
     assert task.outputs["ass"].name == "日.ass"
+
+
+def test_staged_queue_updates_tasks_by_id_and_preserves_success_on_partial_failure(tmp_path):
+    application()
+    worker = tmp_path / "worker.py"
+    worker.write_text("""
+import json
+import sys
+from pathlib import Path
+args = sys.argv
+queue = json.loads(Path(args[args.index('--queue-manifest')+1]).read_text(encoding='utf-8'))
+event = Path(args[args.index('--event-log')+1])
+with event.open('w', encoding='utf-8') as handle:
+    for idx in (1, 0):
+        task = queue['tasks'][idx]
+        for name in ('job_started', 'job_completed' if idx == 0 else 'job_failed'):
+            handle.write(json.dumps(dict(event=name, run_id=queue['run_id'], task_id=task['task_id']))+'\\n')
+raise SystemExit(1)
+""", encoding="utf-8")
+    tasks = [video_task(tmp_path / "A.mp4"), video_task(tmp_path / "bad.mp4")]
+    controller = PipelineController(pipeline_script=worker)
+    config = GuiConfig(output_dir=tmp_path / "out", work_dir=tmp_path / "work", staged_queue=True, extraction_workers=2)
+    controller.start(tasks, config)
+    assert wait_for_queue(controller)
+    assert [task.status for task in tasks] == [TaskStatus.COMPLETED, TaskStatus.FAILED]
+    assert not controller.is_running
+
+
+def test_staged_queue_cancel_file_stops_pending_tasks(tmp_path):
+    application()
+    worker = tmp_path / "worker.py"
+    worker.write_text("""
+import sys
+import time
+from pathlib import Path
+args = sys.argv
+cancel = Path(args[args.index('--cancel-file')+1])
+while not cancel.exists():
+    time.sleep(.01)
+raise SystemExit(130)
+""", encoding="utf-8")
+    tasks = [video_task(tmp_path / "A.mp4"), video_task(tmp_path / "B.mp4")]
+    controller = PipelineController(pipeline_script=worker)
+    controller.start(tasks, GuiConfig(output_dir=tmp_path / "out", work_dir=tmp_path / "work", staged_queue=True))
+    controller.cancel()
+    assert wait_for_queue(controller)
+    assert all(task.status == TaskStatus.WAITING for task in tasks)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_gpu_memory_failure_stops_queue_with_remaining_jobs_waiting(tmp_path, staged):
+    application()
+    worker = tmp_path / "worker.py"
+    worker.write_text("""
+import json
+import sys
+from pathlib import Path
+args = sys.argv
+event = Path(args[args.index('--event-log') + 1])
+fields = {}
+if '--queue-manifest' in args:
+    queue = json.loads(Path(args[args.index('--queue-manifest') + 1]).read_text(encoding='utf-8'))
+    fields = dict(run_id=queue['run_id'], task_id=queue['tasks'][0]['task_id'])
+with event.open('w', encoding='utf-8') as handle:
+    if fields:
+        handle.write(json.dumps(dict(event='job_started', run_id=queue['run_id'], task_id=queue['tasks'][1]['task_id']))+'\\n')
+    for name in ('job_started', 'job_failed', 'batch_failed'):
+        handle.write(json.dumps(dict(event=name, error='CUDA out of memory', **fields))+'\\n')
+raise SystemExit(1)
+""", encoding="utf-8")
+    tasks = [video_task(tmp_path / "A.mp4"), video_task(tmp_path / "B.mp4")]
+    controller = PipelineController(pipeline_script=worker)
+    controller.start(tasks, GuiConfig(output_dir=tmp_path / "out", work_dir=tmp_path / "work", staged_queue=staged))
+    assert wait_for_queue(controller)
+    assert controller.gpu_memory_failed
+    assert [task.status for task in tasks] == [TaskStatus.FAILED, TaskStatus.WAITING]
+    assert tasks[0].task_id in controller.interrupted_task_ids
+
+
+def test_staged_queue_startup_failure_marks_waiting_tasks_failed(tmp_path):
+    application()
+    worker = tmp_path / "worker.py"
+    worker.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+    tasks = [video_task(tmp_path / "A.mp4"), video_task(tmp_path / "B.mp4")]
+    controller = PipelineController(pipeline_script=worker)
+    controller.start(tasks, GuiConfig(output_dir=tmp_path / "out", work_dir=tmp_path / "work", staged_queue=True))
+    assert wait_for_queue(controller)
+    assert [task.status for task in tasks] == [TaskStatus.FAILED, TaskStatus.FAILED]
+    assert all(task.error_key == "exit_code" and task.error_args == {"code": 2} for task in tasks)
+
+
+def test_staged_progress_excludes_fast_completed_tasks_from_stage_denominator(tmp_path):
+    application()
+    tasks = [video_task(tmp_path / name) for name in ("done.mp4", "one.mp4", "two.mp4")]
+    controller = PipelineController()
+    controller._runtime_dir = tmp_path / "run1"
+    controller._batch_tasks = {str(task.task_id): task for task in tasks}
+    seen = []
+    controller.staged_progress.connect(lambda stage, done, total: seen.append((stage, done, total)))
+
+    run_id = controller._runtime_dir.name
+    controller._apply_event({"event": "job_completed", "run_id": run_id, "task_id": tasks[0].task_id, "outputs": {}})
+    controller._apply_event({"event": "stage_completed", "run_id": run_id, "task_id": tasks[1].task_id, "stage": "extract"})
+    controller._apply_event({"event": "stage_completed", "run_id": run_id, "task_id": tasks[2].task_id, "stage": "extract"})
+
+    assert seen == [("extract", 1, 2), ("extract", 2, 2)]
+
+
+def test_staged_progress_excludes_upstream_failed_tasks_from_later_stage_denominator(tmp_path):
+    application()
+    tasks = [video_task(tmp_path / name) for name in ("bad.mp4", "one.mp4", "two.mp4")]
+    controller = PipelineController()
+    controller._runtime_dir = tmp_path / "run2"
+    controller._batch_tasks = {str(task.task_id): task for task in tasks}
+    seen = []
+    controller.staged_progress.connect(lambda stage, done, total: seen.append((stage, done, total)))
+
+    run_id = controller._runtime_dir.name
+    controller._apply_event({"event": "stage_started", "run_id": run_id, "task_id": tasks[0].task_id, "stage": "extract"})
+    controller._apply_event({"event": "stage_failed", "run_id": run_id, "task_id": tasks[0].task_id, "stage": "extract", "error": "corrupt"})
+    controller._apply_event({"event": "job_failed", "run_id": run_id, "task_id": tasks[0].task_id, "error": "corrupt"})
+    controller._apply_event({"event": "stage_completed", "run_id": run_id, "task_id": tasks[1].task_id, "stage": "extract"})
+    controller._apply_event({"event": "stage_completed", "run_id": run_id, "task_id": tasks[2].task_id, "stage": "extract"})
+
+    controller._apply_event({"event": "stage_completed", "run_id": run_id, "task_id": tasks[1].task_id, "stage": "asr"})
+    controller._apply_event({"event": "stage_completed", "run_id": run_id, "task_id": tasks[2].task_id, "stage": "asr"})
+
+    asr_updates = [entry for entry in seen if entry[0] == "asr"]
+    assert asr_updates == [("asr", 1, 2), ("asr", 2, 2)]

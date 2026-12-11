@@ -37,6 +37,7 @@ from target_languages import (
     TargetLanguage,
     translator_supports_target,
 )
+from vram_profiles import VRAM_PROFILES, profile_supports_models
 
 
 PROJECT_ROOT = project_root(Path(__file__))
@@ -93,11 +94,16 @@ class GuiConfig:
     translator: TranslatorPreset = TranslatorPreset.GALTRANSL
     target_language: TargetLanguage = TargetLanguage.SIMPLIFIED_CHINESE
     bilingual: bool = True
+    output_japanese: bool = False
+    japanese_only: bool = False
     quality_report: bool = False
     resume: bool = False
+    staged_queue: bool = False
+    extraction_workers: int = 1
     copy_to_video_dir: bool = True
     cleanup_policy: CleanupPolicy = CleanupPolicy.KEEP_ALL
     asr_batch_size: int = 24
+    vram_profile: int | None = None
     context_size: int = DEFAULT_CONTEXT_SIZE
     translate_batch_size: int = DEFAULT_BATCH_SIZE_BY_TRANSLATOR["galtransl"]
     display_wrap_max_chars: int = DEFAULT_WRAP_CHARS_BY_TARGET[TargetLanguage.SIMPLIFIED_CHINESE]
@@ -113,8 +119,16 @@ class GuiConfig:
     opencc_config: str = DEFAULT_OPENCC_CONFIG
     glossary_path: Path | None = None
 
+    @property
+    def active_translator(self) -> str | None:
+        return None if self.japanese_only else self.translator.value
+
+    @property
+    def uses_speaker_colours(self) -> bool:
+        return self.bilingual and not self.japanese_only and self.colour_by_speaker
+
     def resolved_glossary_path(self) -> Path | None:
-        if self.glossary_path is None:
+        if self.japanese_only or self.glossary_path is None:
             return None
         return self.glossary_path.expanduser().resolve()
 
@@ -125,12 +139,15 @@ class GuiConfig:
         jobs = []
         for index, task in enumerate(tasks, 1):
             video = task.video.resolve()
-            output = output_path_for(video, video, self.output_dir, self.recursive, self.target_language)
+            output = output_path_for(video, video, self.output_dir, self.recursive,
+                                     "ja" if self.japanese_only else self.target_language)
             directory = work_dir_for(video, video, self.work_dir, self.recursive)
             jobs.append(VideoJob(index, video, output, directory, directory / f"{video.stem}.wav"))
         try:
             validate_job_paths(jobs, SimpleNamespace(
                 bilingual=self.bilingual,
+                output_japanese=self.output_japanese,
+                japanese_only=self.japanese_only,
                 no_copy_to_video_dir=not self.copy_to_video_dir,
                 target_language=self.target_language,
                 translator=self.translator.value,
@@ -143,12 +160,21 @@ class GuiConfig:
 
     def validate(self) -> list[ValidationIssue]:
         errors: list[ValidationIssue] = []
-        if not translator_supports_target(self.translator.value, self.target_language):
+        if not self.japanese_only and not translator_supports_target(self.translator.value, self.target_language):
             errors.append(ValidationIssue("translator_target_incompatible"))
+        if self.vram_profile is not None:
+            if self.vram_profile not in VRAM_PROFILES:
+                errors.append(ValidationIssue("vram_profile_invalid"))
+            elif not profile_supports_models(self.vram_profile, self.asr, self.active_translator):
+                errors.append(ValidationIssue("vram_profile_models"))
         asr_cls = AnimeAsrConfig if self.asr == AsrPreset.ANIME else QwenAsrConfig
         asr_issues = validate_asr_config(asr_cls(batch_size=self.asr_batch_size))
         if any(issue.field == "batch_size" for issue in asr_issues):
             errors.append(ValidationIssue("asr_batch_positive"))
+        if self.extraction_workers not in (1, 2):
+            errors.append(ValidationIssue("extraction_workers_invalid"))
+        if self.japanese_only:
+            return errors
         # Validate both persisted numeric controls even when the selected backend
         # currently ignores one of them; switching models later must not revive an
         # invalid saved value.
@@ -172,6 +198,8 @@ class GuiConfig:
             and not glossary.is_file()
         ):
             errors.append(ValidationIssue("glossary_missing"))
+        if not self.bilingual:
+            return errors
         bilingual_issues = validate_bilingual_config(
             BilingualAssConfig(
                 font=self.bilingual_font,
@@ -228,7 +256,6 @@ class GuiConfig:
             "--translator", self.translator.value,
             "--target-language", self.target_language.value,
             "--cleanup-policy", self.cleanup_policy.value,
-            f"--{self.asr.value}-batch-size", str(self.asr_batch_size),
             "--translate-batch-size", str(self.translate_batch_size),
             "--display-wrap-max-chars", str(self.display_wrap_max_chars),
             "--bilingual-font", self.bilingual_font,
@@ -240,24 +267,32 @@ class GuiConfig:
             "--bilingual-male-colour", self.bilingual_male_colour,
             "--bilingual-female-colour", self.bilingual_female_colour,
         ]
-        if self.translator != TranslatorPreset.SUGOI:
+        if self.vram_profile is None:
+            command.extend((f"--{self.asr.value}-batch-size", str(self.asr_batch_size)))
+        else:
+            command.extend(("--vram-profile", str(self.vram_profile)))
+        if self.japanese_only:
+            command.append("--japanese-only")
+        elif self.translator != TranslatorPreset.SUGOI:
             command.extend(("--context-size", str(self.context_size)))
             glossary = self.resolved_glossary_path()
             if glossary is not None:
                 command.extend(("--glossary", str(glossary)))
-        if self.target_language == TargetLanguage.TRADITIONAL_CHINESE:
+        if not self.japanese_only and self.target_language == TargetLanguage.TRADITIONAL_CHINESE:
             command.extend(("--opencc-config", self.opencc_config))
         if self.recursive:
             command.append("--recursive")
         if not self.bilingual:
             command.append("--no-bilingual")
+        if self.output_japanese and not self.japanese_only:
+            command.append("--output-japanese")
         if self.quality_report:
             command.append("--quality-report")
         if self.resume:
             command.append("--resume")
         if not self.copy_to_video_dir:
             command.append("--no-copy-to-video-dir")
-        if self.colour_by_speaker:
+        if self.uses_speaker_colours:
             command.append("--colour-by-speaker")
         return command
 
@@ -280,6 +315,8 @@ class GuiTask:
     error: str = ""
     outputs: dict[str, Path] = field(default_factory=dict)
     review_count: int = 0
+    no_japanese_cues: bool = False
+    gpu_interrupted: bool = False
 
     @property
     def source_available(self) -> bool:
@@ -314,6 +351,8 @@ class GuiTask:
         self.error = ""
         self.outputs.clear()
         self.review_count = 0
+        self.no_japanese_cues = False
+        self.gpu_interrupted = False
 
 
 def discover_dropped_videos(paths: Iterable[Path], recursive: bool) -> list[Path]:
@@ -344,8 +383,8 @@ def missing_model_files(config: GuiConfig, project_root: Path = PROJECT_ROOT) ->
     required = required_model_paths(
         project_root,
         config.asr.value,
-        config.translator.value,
-        colour_by_speaker=config.colour_by_speaker,
+        config.active_translator,
+        colour_by_speaker=config.uses_speaker_colours,
     )
     return [
         path
@@ -360,8 +399,8 @@ def unavailable_model_states(
 ) -> dict[str, ModelInstallState]:
     keys = required_model_keys(
         config.asr.value,
-        config.translator.value,
-        colour_by_speaker=config.colour_by_speaker,
+        config.active_translator,
+        colour_by_speaker=config.uses_speaker_colours,
     )
     return {
         spec.key: state
@@ -384,18 +423,21 @@ def task_report_paths(task: GuiTask) -> tuple[Path | None, Path | None]:
     )
 
 
-def serialize_pending_queue(tasks: Iterable[GuiTask]) -> list[dict[str, str]]:
+def serialize_pending_queue(tasks: Iterable[GuiTask]) -> list[dict[str, str | bool]]:
     """Serialize unfinished/retryable tasks for persistence across GUI restarts."""
-    items: list[dict[str, str]] = []
+    items: list[dict[str, str | bool]] = []
     for task in tasks:
         if task.status == TaskStatus.COMPLETED:
             continue
         status = TaskStatus.WAITING if task.status == TaskStatus.RUNNING else task.status
-        items.append({
+        item: dict[str, str | bool] = {
             "video": str(task.video),
             "status": status.value,
             "error": task.error if status == TaskStatus.FAILED else "",
-        })
+        }
+        if task.gpu_interrupted:
+            item["gpu_interrupted"] = True
+        items.append(item)
     return items
 
 
@@ -435,5 +477,6 @@ def deserialize_pending_queue(
         seen.add(key)
         status = allowed_statuses.get(str(item.get("status") or ""), TaskStatus.WAITING)
         error = str(item.get("error") or "") if status == TaskStatus.FAILED else ""
-        restored.append(GuiTask(video=video, status=status, error=error))
+        restored.append(GuiTask(video=video, status=status, error=error,
+                                gpu_interrupted=item.get("gpu_interrupted") is True))
     return restored

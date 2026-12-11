@@ -1634,6 +1634,29 @@ def test_qwen_alignment_still_splits_large_internal_gap():
     assert [e.text for e in entries] == ["今日は仕事", "明日は休み"]
 
 
+@pytest.mark.parametrize(("word_start", "expected"), [
+    (3.0, ["開始。", "今日は仕事明日は休み。"]),
+    (5.0, ["開始。", "今日は仕事", "明日は休み。"]),
+])
+def test_qwen_alignment_requires_gap_before_character_duration_cap(word_start, expected):
+    raw = _aligned_raw(
+        "開始。今日は仕事明日は休み。",
+        [
+            {"text": "開始", "start": 0.0, "end": 0.4},
+            {"text": "今日は仕事", "start": 2.5, "end": 3.0},
+            {"text": "明日は休み", "start": word_start, "end": 7.5},
+        ],
+        backend="qwen",
+    )
+
+    entries = entries_from_raw(raw, _shaping_args(
+        text_backend="qwen", phrase_max_chars=80, phrase_max_internal_gap=1.5,
+    ))
+
+    assert [entry.text for entry in entries] == expected
+    assert entries[-1].end == pytest.approx(7.5)
+
+
 @pytest.mark.parametrize("backend", ["anime", "qwen"])
 def test_alignment_claims_short_frame_tail_before_display_floor(backend):
     raw = _aligned_raw(
@@ -2260,3 +2283,22 @@ def test_transcribe_anime_batches_in_chronological_order(monkeypatch):
     assert [(c.start, c.end) for c in chunks] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
     assert [(c["start"], c["end"]) for c in raw["chunks"]] == [(0.0, 1.0), (2.0, 5.0), (6.0, 8.0)]
     assert asr.entries_from_raw(raw, args) == entries
+
+
+def test_transcribe_anime_skips_aligner_load_when_no_speech_clips(monkeypatch):
+    import transcribe_ja_srt_qwen as asr
+
+    monkeypatch.setattr(asr, "load_full_audio", lambda _: (np.zeros(16000, dtype=np.float32), 16000))
+    args = asr.build_parser().parse_args([
+        "audio.wav", "out.srt", "--text-backend", "anime", "--device", "cpu",
+    ])
+    asr.normalize_runtime_args(args)
+    entries, chunks, raw = asr.transcribe_anime(
+        args,
+        prepared_jobs=([], "whisperseg"),
+        prepared_text=([], 0, 0.0, None),
+        aligner_for_file=lambda _a: pytest.fail("Should not load aligner when there are no speech clips"),
+    )
+    assert entries == []
+    assert chunks == []
+    assert raw["text_batch_splits"] == 0

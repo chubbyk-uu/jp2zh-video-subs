@@ -1,6 +1,6 @@
 """Context budgeting for the llama.cpp subtitle translators."""
 
-from llama_cpp import Llama
+from llama_cpp import LLAMA_DEFAULT_SEED, Llama
 
 
 class TranslationContextOverflow(Exception):
@@ -8,6 +8,13 @@ class TranslationContextOverflow(Exception):
 
 
 class TranslationLlama(Llama):
+    def reset_for_file(self, seed: int) -> None:
+        """Start a fresh subtitle stream while keeping its model weights loaded."""
+        self.reset()
+        self._ctx.kv_cache_clear()
+        self.set_cache(None)
+        self.set_seed(seed or LLAMA_DEFAULT_SEED)
+
     def create_completion(self, prompt, *, max_tokens=16, **kwargs):
         if kwargs.get("suffix") is None:
             if isinstance(prompt, str):

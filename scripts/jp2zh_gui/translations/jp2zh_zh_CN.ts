@@ -4,197 +4,197 @@
 <context>
     <name>AdvancedSettingsDialog</name>
     <message>
-        <location filename="../window.py" line="318"/>
+        <location filename="../window.py" line="328"/>
         <source>Advanced subtitle and translation settings</source>
         <translation>高级字幕与翻译设置</translation>
     </message>
     <message>
-        <location filename="../window.py" line="319"/>
+        <location filename="../window.py" line="329"/>
         <source>Number of preceding lines supplied to the translation model; 0 translates each line independently.</source>
         <translation>提供给翻译模型的前文轮数；0 表示逐句独立翻译。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="321"/>
+        <location filename="../window.py" line="331"/>
         <source>Translation context</source>
         <translation>翻译上下文</translation>
     </message>
     <message>
-        <location filename="../window.py" line="345"/>
+        <location filename="../window.py" line="355"/>
         <source>These settings affect translation context and grouping, not GPU parallelism.</source>
         <translation>这些参数影响翻译语境和分组，不是显存并行参数。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="346"/>
+        <location filename="../window.py" line="356"/>
         <source>Translation</source>
         <translation>翻译设置</translation>
     </message>
     <message>
-        <location filename="../window.py" line="349"/>
+        <location filename="../window.py" line="359"/>
         <source> chars</source>
         <translation> 字</translation>
     </message>
     <message>
-        <location filename="../window.py" line="347"/>
+        <location filename="../window.py" line="357"/>
         <source>Wrap long subtitles</source>
         <translation>长字幕自动换行</translation>
     </message>
     <message>
-        <location filename="../window.py" line="351"/>
+        <location filename="../window.py" line="361"/>
         <source>Preferred line length</source>
         <translation>建议每行字符数</translation>
     </message>
     <message>
-        <location filename="../window.py" line="355"/>
+        <location filename="../window.py" line="365"/>
         <source>Japanese font size</source>
         <translation>日文字号</translation>
     </message>
     <message>
-        <location filename="../window.py" line="320"/>
+        <location filename="../window.py" line="330"/>
         <source>Maximum number of consecutive subtitles translated together; this is not GPU parallelism.</source>
         <translation>连续成组翻译的最大字幕条数；不是 GPU 并行数。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="322"/>
+        <location filename="../window.py" line="332"/>
         <source>Translation batch size</source>
         <translation>翻译批大小</translation>
     </message>
     <message>
-        <location filename="../window.py" line="348"/>
+        <location filename="../window.py" line="358"/>
         <source>Wrap long Chinese text near punctuation and English text at a word boundary</source>
         <translation>中文长句按附近标点换行，英文长句在单词边界换行</translation>
     </message>
     <message>
-        <location filename="../window.py" line="350"/>
+        <location filename="../window.py" line="360"/>
         <source>Cue count and timing stay unchanged; English uses a separately evaluated default.</source>
         <translation>字幕条数和时间轴保持不变；英文默认值需单独评估。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="352"/>
+        <location filename="../window.py" line="362"/>
         <source>Target subtitle font</source>
         <translation>译文字幕字体</translation>
     </message>
     <message>
-        <location filename="../window.py" line="353"/>
+        <location filename="../window.py" line="363"/>
         <source>Japanese subtitle font</source>
         <translation>日文字幕字体</translation>
     </message>
     <message>
-        <location filename="../window.py" line="354"/>
+        <location filename="../window.py" line="364"/>
         <source>Target font size</source>
         <translation>译文字幕字号</translation>
     </message>
     <message>
-        <location filename="../window.py" line="357"/>
+        <location filename="../window.py" line="367"/>
         <source>Target colour</source>
         <translation>译文字幕颜色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="358"/>
+        <location filename="../window.py" line="368"/>
         <source>Japanese colour</source>
         <translation>日文颜色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="359"/>
+        <location filename="../window.py" line="369"/>
         <source>Male speaker colour</source>
         <translation>男性颜色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="360"/>
+        <location filename="../window.py" line="370"/>
         <source>Female speaker colour</source>
         <translation>女性颜色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="366"/>
+        <location filename="../window.py" line="376"/>
         <source>Subtitle style</source>
         <translation>字幕样式</translation>
     </message>
     <message>
-        <location filename="../window.py" line="367"/>
+        <location filename="../window.py" line="377"/>
         <source>Restore defaults</source>
         <translation>恢复默认值</translation>
     </message>
     <message>
-        <location filename="../window.py" line="368"/>
+        <location filename="../window.py" line="378"/>
         <source>OK</source>
         <translation>确定</translation>
     </message>
     <message>
-        <location filename="../window.py" line="369"/>
+        <location filename="../window.py" line="379"/>
         <source>Cancel</source>
         <translation>取消</translation>
     </message>
     <message>
-        <location filename="../window.py" line="413"/>
+        <location filename="../window.py" line="423"/>
         <source>{value} (click to choose a colour)</source>
         <translation>{value}（点击选择颜色）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="417"/>
+        <location filename="../window.py" line="427"/>
         <source>Choose subtitle colour</source>
         <translation>选择字幕颜色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="323"/>
+        <location filename="../window.py" line="333"/>
         <source>Traditional Chinese profile</source>
         <translation>繁体转换方案</translation>
     </message>
     <message>
-        <location filename="../window.py" line="324"/>
+        <location filename="../window.py" line="334"/>
         <source>OpenCC conversion profile used only for Traditional Chinese output.</source>
         <translation>仅在输出繁体中文时生效的 OpenCC 转换方案。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="326"/>
+        <location filename="../window.py" line="336"/>
         <source>Generic Traditional (s2t)</source>
         <translation>通用繁体 (s2t)</translation>
     </message>
     <message>
-        <location filename="../window.py" line="327"/>
+        <location filename="../window.py" line="337"/>
         <source>Taiwan standard (s2tw)</source>
         <translation>台湾正体 (s2tw)</translation>
     </message>
     <message>
-        <location filename="../window.py" line="328"/>
+        <location filename="../window.py" line="338"/>
         <source>Taiwan standard + phrases (s2twp)</source>
         <translation>台湾正体含用词 (s2twp)</translation>
     </message>
     <message>
-        <location filename="../window.py" line="329"/>
+        <location filename="../window.py" line="339"/>
         <source>Hong Kong standard (s2hk)</source>
         <translation>香港繁体 (s2hk)</translation>
     </message>
     <message>
-        <location filename="../window.py" line="340"/>
+        <location filename="../window.py" line="350"/>
         <source>Glossary file</source>
         <translation>外部术语表</translation>
     </message>
     <message>
-        <location filename="../window.py" line="341"/>
+        <location filename="../window.py" line="351"/>
         <source>Optional: src-&gt;dst #note or JSON</source>
         <translation>可选：src-&gt;dst #说明 或 JSON</translation>
     </message>
     <message>
-        <location filename="../window.py" line="342"/>
+        <location filename="../window.py" line="352"/>
         <source>Custom glossary merged over built-in Chinese terms (GalTransl/Sakura only).</source>
         <translation>自定义术语表，会叠加覆盖内置中文术语（仅 GalTransl/Sakura 有效）。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="343"/>
+        <location filename="../window.py" line="353"/>
         <source>Browse…</source>
         <translation>浏览…</translation>
     </message>
     <message>
-        <location filename="../window.py" line="344"/>
+        <location filename="../window.py" line="354"/>
         <source>Clear</source>
         <translation>清除</translation>
     </message>
     <message>
-        <location filename="../window.py" line="393"/>
+        <location filename="../window.py" line="403"/>
         <source>Select glossary file</source>
         <translation>选择术语表文件</translation>
     </message>
     <message>
-        <location filename="../window.py" line="395"/>
+        <location filename="../window.py" line="405"/>
         <source>Glossary files (*.txt *.tsv *.json);;All files (*)</source>
         <translation>术语表文件 (*.txt *.tsv *.json);;所有文件 (*)</translation>
     </message>
@@ -215,65 +215,70 @@
 <context>
     <name>DeviceStatus</name>
     <message>
-        <location filename="../window.py" line="87"/>
-        <location filename="../window.py" line="112"/>
+        <location filename="../window.py" line="93"/>
+        <location filename="../window.py" line="120"/>
         <source>Not detected (model missing)</source>
         <translation>未检测（缺少模型）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="88"/>
-        <location filename="../window.py" line="113"/>
+        <location filename="../window.py" line="94"/>
+        <location filename="../window.py" line="121"/>
         <source>Probe failed</source>
         <translation>检测失败</translation>
     </message>
     <message>
-        <location filename="../window.py" line="89"/>
-        <location filename="../window.py" line="126"/>
+        <location filename="../window.py" line="95"/>
+        <location filename="../window.py" line="136"/>
         <source>Unknown</source>
         <translation>未知</translation>
     </message>
     <message>
-        <location filename="../window.py" line="117"/>
+        <location filename="../window.py" line="104"/>
+        <source>Device: CUDA · {gpu}</source>
+        <translation>设备：CUDA · {gpu}</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="125"/>
         <source>Not detected</source>
         <translation>未检测</translation>
     </message>
     <message>
-        <location filename="../window.py" line="118"/>
+        <location filename="../window.py" line="126"/>
         <source>GPU: {gpu}</source>
         <translation>GPU：{gpu}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="119"/>
+        <location filename="../window.py" line="129"/>
         <source>ASR: {asr} · VAD: {vad} · Translation: {translation}</source>
         <translation>ASR：{asr} · 语音切分：{vad} · 翻译：{translation}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="123"/>
+        <location filename="../window.py" line="133"/>
         <source>Unavailable</source>
         <translation>不可用</translation>
     </message>
     <message>
-        <location filename="../window.py" line="92"/>
+        <location filename="../window.py" line="98"/>
         <source>VAD {state}</source>
         <translation>语音切分 {state}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="93"/>
+        <location filename="../window.py" line="99"/>
         <source>Translation {state}</source>
         <translation>翻译 {state}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="98"/>
+        <location filename="../window.py" line="106"/>
         <source>Device: CUDA · {gpu} (ASR ✓ / VAD ✓ / Translation ✓)</source>
         <translation>运行设备：CUDA · {gpu}（ASR ✓ / VAD ✓ / 翻译 ✓）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="100"/>
+        <location filename="../window.py" line="108"/>
         <source>Device: partial CUDA · {gpu} ({parts})</source>
         <translation>运行设备：部分 CUDA · {gpu}（{parts}）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="101"/>
+        <location filename="../window.py" line="109"/>
         <source>Device: CUDA unavailable; ASR cannot start ({parts})</source>
         <translation>运行设备：CUDA 不可用，ASR 无法启动（{parts}）</translation>
     </message>
@@ -281,756 +286,907 @@
 <context>
     <name>MainWindow</name>
     <message>
-        <location filename="../window.py" line="994"/>
+        <location filename="../window.py" line="2351"/>
+        <source>Translation</source>
+        <translation>翻译字幕</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1093"/>
+        <source>Queue mode</source>
+        <translation>队列处理方式</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1095"/>
+        <source>Finish each video</source>
+        <translation>逐个视频完成</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1096"/>
+        <source>Process queue by stage</source>
+        <translation>按阶段处理整队列</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1099"/>
+        <source>Stage mode extracts all audio, then transcribes all videos, then translates. It uses more temporary disk space.</source>
+        <translation>按阶段模式先抽取全部音频，再听写全部视频，最后翻译。此模式需要更多临时磁盘空间。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1102"/>
+        <source>1 extraction worker</source>
+        <translation>1 路音频提取</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1103"/>
+        <source>2 extraction workers</source>
+        <translation>2 路并行提取</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1037"/>
         <source>Japanese Video Subtitle Tool</source>
         <translation>日语视频中文字幕工具</translation>
     </message>
     <message>
-        <location filename="../window.py" line="995"/>
+        <location filename="../window.py" line="1038"/>
         <source>Input tasks (drop videos or folders here)</source>
         <translation>输入任务（可直接拖入视频或文件夹）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="997"/>
+        <location filename="../window.py" line="1040"/>
         <source>Video</source>
         <translation>视频</translation>
     </message>
     <message>
-        <location filename="../window.py" line="997"/>
+        <location filename="../window.py" line="1040"/>
         <source>Status</source>
         <translation>状态</translation>
     </message>
     <message>
-        <location filename="../window.py" line="997"/>
+        <location filename="../window.py" line="1040"/>
         <source>Progress</source>
         <translation>进度</translation>
     </message>
     <message>
-        <location filename="../window.py" line="997"/>
+        <location filename="../window.py" line="1040"/>
         <source>Output</source>
         <translation>输出</translation>
     </message>
     <message>
-        <location filename="../window.py" line="999"/>
+        <location filename="../window.py" line="1042"/>
         <source>Add videos</source>
         <translation>添加视频</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1000"/>
+        <location filename="../window.py" line="1043"/>
         <source>Add folder</source>
         <translation>添加文件夹</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1003"/>
+        <location filename="../window.py" line="1046"/>
         <source>Remove selected</source>
         <translation>移除选中</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1004"/>
+        <location filename="../window.py" line="1047"/>
         <source>Clear</source>
         <translation>清空</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1005"/>
+        <location filename="../window.py" line="1048"/>
         <source>Models and common settings</source>
         <translation>模型与常用设置</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1006"/>
+        <location filename="../window.py" line="1049"/>
         <source>ASR model</source>
         <translation>ASR 模型</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1007"/>
+        <location filename="../window.py" line="1050"/>
         <source>Translation model</source>
         <translation>翻译模型</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1010"/>
+        <location filename="../window.py" line="1053"/>
         <source>Anime (recommended)</source>
         <translation>Anime（推荐）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1014"/>
-        <location filename="../window.py" line="1166"/>
+        <location filename="../window.py" line="1057"/>
+        <location filename="../window.py" line="1264"/>
         <source>GalTransl 7B (recommended)</source>
         <translation>GalTransl 7B（推荐）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1021"/>
+        <location filename="../window.py" line="1064"/>
         <source>English (Experimental)</source>
         <translation>英文（实验性）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1023"/>
-        <location filename="../window.py" line="1391"/>
+        <location filename="../window.py" line="1070"/>
+        <location filename="../window.py" line="1507"/>
         <source>Probing…</source>
         <translation>检测中…</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1023"/>
-        <location filename="../window.py" line="1405"/>
+        <location filename="../window.py" line="1070"/>
+        <location filename="../window.py" line="1540"/>
         <source>Refresh</source>
         <translation>刷新</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1025"/>
+        <location filename="../window.py" line="1072"/>
         <source>Output folder</source>
         <translation>输出目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1026"/>
+        <location filename="../window.py" line="1073"/>
         <source>Work folder</source>
         <translation>工作目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1027"/>
+        <location filename="../window.py" line="1074"/>
         <source>After success</source>
         <translation>成功后清理</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1028"/>
-        <location filename="../window.py" line="1029"/>
+        <location filename="../window.py" line="1075"/>
+        <location filename="../window.py" line="1076"/>
         <source>Browse…</source>
         <translation>浏览…</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1031"/>
+        <location filename="../window.py" line="1078"/>
         <source>Keep all intermediate files</source>
         <translation>保留全部中间产物</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1032"/>
+        <location filename="../window.py" line="1079"/>
         <source>Delete WAV after success</source>
         <translation>成功后删除 WAV</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1033"/>
+        <location filename="../window.py" line="1080"/>
         <source>Keep only final subtitles, QC report, and logs</source>
         <translation>成功后仅保留最终字幕、质检和日志</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1035"/>
+        <location filename="../window.py" line="1082"/>
         <source>Output and performance</source>
         <translation>输出与性能</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1037"/>
+        <location filename="../window.py" line="1084"/>
         <source>Generate bilingual ASS</source>
         <translation>生成双语 ASS</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1038"/>
+        <location filename="../window.py" line="1085"/>
+        <source>Also save Japanese SRT</source>
+        <translation>同时保存日文 SRT</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1087"/>
         <source>Generate quality report</source>
         <translation>生成质量报告</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1039"/>
+        <location filename="../window.py" line="1088"/>
         <source>Flags subtitle structure and possible risks; without an audio-verified reference, it does not measure recognition accuracy.</source>
         <translation>检查字幕结构并提示疑似风险；没有听音确认的参考字幕时，不计算识别准确率。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1044"/>
-        <source>ASR batch size</source>
-        <translation>ASR 批大小</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="1046"/>
-        <source>High throughput (24)</source>
-        <translation>高吞吐（24）</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="1047"/>
-        <source>Performance (16)</source>
-        <translation>性能优先（16）</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="1048"/>
-        <source>Low load (8)</source>
-        <translation>低负载（8）</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="1049"/>
-        <source>Compatibility (4)</source>
-        <translation>兼容优先（4）</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="1053"/>
-        <source>Larger batches raise GPU throughput but also VRAM use and CPU feed pressure.</source>
-        <translation>批次增大会提高 GPU 吞吐，也会增加显存占用和 CPU 供数压力。</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="1056"/>
-        <source>Qwen usually uses more VRAM than Anime; results at the same level vary by model and hardware.</source>
-        <translation>Qwen 通常比 Anime 占用更多显存；同一档位的效果也会因模型和硬件而异。</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="1036"/>
+        <location filename="../window.py" line="1083"/>
         <source>Scan subfolders</source>
         <translation>扫描子目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1008"/>
+        <location filename="../window.py" line="1051"/>
         <source>Subtitle language</source>
         <translation>字幕语言</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1019"/>
+        <location filename="../window.py" line="1062"/>
         <source>Simplified Chinese</source>
         <translation>简体中文</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1020"/>
+        <location filename="../window.py" line="1063"/>
         <source>Traditional Chinese</source>
         <translation>繁体中文</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1024"/>
+        <location filename="../window.py" line="1065"/>
+        <source>Japanese SRT only</source>
+        <translation>仅日文 SRT</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1068"/>
+        <source>Japanese SRT only runs speech recognition and timing. No translation model is needed.</source>
+        <translation>选择「仅日文 SRT」时，只做听写和时间轴对齐，无需翻译模型。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1071"/>
         <source>Manage models…</source>
         <translation>管理模型…</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1040"/>
+        <location filename="../window.py" line="1086"/>
+        <source>Save a separate Japanese SRT alongside the translation.</source>
+        <translation>生成译文时，额外保存一份日文 SRT。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1089"/>
         <source>Resume completed stages</source>
         <translation>复用已完成阶段</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1041"/>
+        <location filename="../window.py" line="1090"/>
         <source>Reuse complete WAV, Japanese SRT, and translated subtitle files; disable this after changing models or key settings.</source>
         <translation>复用完整的 WAV、日文 SRT 和译文字幕；更改模型或关键设置后请关闭此项。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1042"/>
+        <location filename="../window.py" line="1091"/>
         <source>Copy subtitles beside video</source>
         <translation>复制字幕到视频目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1043"/>
+        <location filename="../window.py" line="1092"/>
         <source>Colour by speaker gender</source>
         <translation>按说话人性别着色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1060"/>
-        <source>Lower for low VRAM or CPU-limited GPU idle.</source>
-        <translation>显存不足时降低；CPU 较弱导致 GPU 空闲较多时也应降低。</translation>
+        <location filename="../window.py" line="1105"/>
+        <source>GPU memory profile:</source>
+        <translation>显存档位：</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1062"/>
+        <location filename="../window.py" line="1114"/>
         <source>Advanced settings…</source>
         <translation>高级字幕与翻译设置…</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1063"/>
+        <location filename="../window.py" line="1115"/>
         <source>Advanced subtitle and translation settings…</source>
         <translation>高级字幕与翻译设置…</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1064"/>
-        <source>Tips</source>
-        <translation>使用提示</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="1066"/>
-        <source>Drop videos or folders into the left panel
-The work folder stores intermediate files; the output folder stores final subtitles
-Do not reuse completed stages after changing models or key settings</source>
-        <translation>可将视频或文件夹直接拖入左侧
-工作目录保存中间产物，输出目录保存最终字幕
-更换模型或关键参数后，请勿复用已完成阶段</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="1070"/>
+        <location filename="../window.py" line="1118"/>
         <source>Show logs</source>
         <translation>显示日志</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1071"/>
+        <location filename="../window.py" line="1119"/>
         <source>Drag to resize the log panel</source>
         <translation>拖动调整日志高度</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1074"/>
+        <location filename="../window.py" line="1122"/>
         <source>Start</source>
         <translation>开始处理</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1075"/>
+        <location filename="../window.py" line="1123"/>
+        <source>Continue unfinished tasks</source>
+        <translation>继续未完成任务</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1124"/>
         <source>Cancel</source>
         <translation>取消</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1076"/>
+        <location filename="../window.py" line="1125"/>
         <source>Open work folder</source>
         <translation>打开工作目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1077"/>
+        <location filename="../window.py" line="1126"/>
         <source>Open output folder</source>
         <translation>打开输出目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1078"/>
+        <location filename="../window.py" line="1127"/>
         <source>Settings</source>
         <translation>设置</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1079"/>
+        <location filename="../window.py" line="1128"/>
         <source>Language</source>
         <translation>语言</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1080"/>
+        <location filename="../window.py" line="1129"/>
         <source>System language</source>
         <translation>跟随系统语言</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1084"/>
+        <location filename="../window.py" line="1133"/>
         <source>Startup and behaviour</source>
         <translation>启动与行为</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1085"/>
+        <location filename="../window.py" line="1134"/>
         <source>Probe device at startup</source>
         <translation>启动时检测运行设备</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1086"/>
+        <location filename="../window.py" line="1135"/>
         <source>Open output folder when queue finishes</source>
         <translation>队列完成后打开输出目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1087"/>
+        <location filename="../window.py" line="1136"/>
         <source>Open configuration folder</source>
         <translation>打开配置文件夹</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1088"/>
+        <location filename="../window.py" line="1137"/>
         <source>Restore all defaults…</source>
         <translation>恢复全部默认设置…</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1089"/>
+        <location filename="../window.py" line="1138"/>
         <source>Help</source>
         <translation>帮助</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1090"/>
+        <location filename="../window.py" line="1139"/>
         <source>User guide</source>
         <translation>使用说明</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1091"/>
+        <location filename="../window.py" line="1140"/>
         <source>About</source>
         <translation>关于</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1100"/>
+        <location filename="../window.py" line="1151"/>
         <source>Waiting for tasks</source>
         <translation>等待任务</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1273"/>
+        <location filename="../window.py" line="1237"/>
+        <source>Output folder · {files}</source>
+        <translation>输出文件夹 · {files}</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1238"/>
+        <source>Beside each video · {files}</source>
+        <translation>视频旁 · {files}</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1239"/>
+        <source>Copy beside video is off</source>
+        <translation>未开启复制到视频旁</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1245"/>
+        <source>Qwen ASR requires the 12 GiB profile or above.</source>
+        <translation>Qwen ASR 需要 12 GiB 及以上显存档位。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1377"/>
+        <source>Completed (no subtitle cues)</source>
+        <translation>已完成（未生成字幕条目）</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1384"/>
         <source>Preparing Japanese ASR</source>
         <translation>正在准备日语识别</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1274"/>
+        <location filename="../window.py" line="1385"/>
         <source>Loading translation model</source>
         <translation>正在加载翻译模型</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1275"/>
+        <location filename="../window.py" line="1386"/>
         <source>Generating bilingual ASS</source>
         <translation>正在生成双语 ASS</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1276"/>
+        <location filename="../window.py" line="1387"/>
         <source>Generating quality report</source>
         <translation>正在生成质量报告</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1277"/>
+        <location filename="../window.py" line="1388"/>
         <source>Loading Anime model</source>
         <translation>正在加载 Anime 模型</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1278"/>
+        <location filename="../window.py" line="1389"/>
         <source>Running Anime recognition ({current}/{total})</source>
         <translation>正在进行 Anime 识别（{current}/{total}）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1279"/>
+        <location filename="../window.py" line="1390"/>
         <source>Running forced alignment ({current}/{total})</source>
         <translation>正在进行强制对齐（{current}/{total}）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1280"/>
+        <location filename="../window.py" line="1391"/>
         <source>Running Qwen recognition ({current}/{total})</source>
         <translation>正在进行 Qwen 识别（{current}/{total}）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1281"/>
+        <location filename="../window.py" line="1392"/>
         <source>Analysing semantic scenes</source>
         <translation>正在分析语义场景</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1282"/>
+        <location filename="../window.py" line="1393"/>
         <source>Analysing speech segments</source>
         <translation>正在分析语音片段</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1283"/>
+        <location filename="../window.py" line="1394"/>
         <source>Running Qwen Japanese ASR</source>
         <translation>正在运行 Qwen 日语识别</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1284"/>
+        <location filename="../window.py" line="1395"/>
         <source>Finalising Japanese subtitles</source>
         <translation>正在整理日语字幕</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1285"/>
+        <location filename="../window.py" line="1396"/>
         <source>Translating subtitles ({current}/{total})</source>
         <translation>正在翻译字幕（{current}/{total}）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1292"/>
+        <location filename="../window.py" line="1403"/>
+        <location filename="../window.py" line="2349"/>
         <source>Extracting audio</source>
         <translation>提取音频</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1293"/>
+        <location filename="../window.py" line="1404"/>
+        <location filename="../window.py" line="2350"/>
         <source>Japanese ASR</source>
         <translation>日语识别</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1294"/>
+        <location filename="../window.py" line="1405"/>
         <source>Chinese translation</source>
         <translation>中文翻译</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1295"/>
+        <location filename="../window.py" line="1406"/>
+        <location filename="../window.py" line="2352"/>
         <source>Generating ASS</source>
         <translation>生成 ASS</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1296"/>
+        <location filename="../window.py" line="1407"/>
+        <location filename="../window.py" line="2353"/>
         <source>Quality check</source>
         <translation>质量检查</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1297"/>
+        <location filename="../window.py" line="1408"/>
+        <location filename="../window.py" line="2354"/>
         <source>Cleaning intermediate files</source>
         <translation>清理中间产物</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1301"/>
+        <location filename="../window.py" line="1412"/>
         <source>Waiting</source>
         <translation>等待中</translation>
     </message>
     <message>
+        <location filename="../window.py" line="1584"/>
+        <source>Requires the 12 GiB profile or above.</source>
+        <translation>需要 12 GiB 及以上档位。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1599"/>
+        <source>{option} · 12 GiB+</source>
+        <translation>{option} · 12 GiB+</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1609"/>
+        <source>This profile exceeds the detected GPU capacity.</source>
+        <translation>此档位超过检测到的显卡容量。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1621"/>
+        <source>This GPU has {total:.1f} GiB. The lowest supported profile needs a 6 GiB card.</source>
+        <translation>此显卡有 {total:.1f} GiB 显存，最低档要求 6 GiB 显卡。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1647"/>
+        <source>Qwen ASR needs 12 GiB or above. Select Anime or raise the profile.</source>
+        <translation>Qwen 需要 12 GiB 及以上档位，请改选 Anime 或提高档位。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1649"/>
+        <source>English subtitles need 12 GiB or above. Select Chinese or Japanese, or raise the profile.</source>
+        <translation>英文字幕需要 12 GiB 及以上档位，请改选中文或日文，或提高档位。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1650"/>
+        <source>This profile needs Anime and GalTransl 7B. Change models or raise the profile.</source>
+        <translation>此档仅支持 Anime 和 GalTransl 7B，请切换模型或提高档位。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1679"/>
+        <source>Reuse verified stages with the current settings.</source>
+        <translation>用当前设置继续，复用已通过校验的阶段。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1773"/>
+        <source>Reprocess with current settings</source>
+        <translation>用当前设置重新处理</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1798"/>
+        <source>Task queued. Start to apply the current settings.</source>
+        <translation>任务已加入等待队列，点击「开始」应用当前设置。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="2084"/>
+        <source>ASR models ready · No translation needed</source>
+        <translation>听写模型已就绪 · 无需翻译</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1149"/>
+        <location filename="../window.py" line="2371"/>
+        <source>Queue paused for GPU memory</source>
+        <translation>队列因显存问题暂停</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="2374"/>
+        <source>CUDA memory was insufficient or could not be verified. Free GPU memory or lower the profile, then choose Continue unfinished tasks.</source>
+        <translation>CUDA 显存不足或无法确认。请释放显存或降低档位，再点「继续未完成任务」。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1381"/>
+        <location filename="../window.py" line="1892"/>
         <source>Source video unavailable</source>
         <translation>源视频暂不可用</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1302"/>
+        <location filename="../window.py" line="1413"/>
         <source>Processing</source>
         <translation>处理中</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1303"/>
+        <location filename="../window.py" line="1414"/>
         <source>Completed</source>
         <translation>已完成</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1270"/>
+        <location filename="../window.py" line="1379"/>
         <source>Completed ({count} cues need review)</source>
         <translation>已完成（{count} 条需复核）</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1304"/>
+        <location filename="../window.py" line="1415"/>
         <source>Failed</source>
         <translation>失败</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1305"/>
+        <location filename="../window.py" line="1416"/>
         <source>Cancelled</source>
         <translation>已取消</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1313"/>
+        <location filename="../window.py" line="1424"/>
         <source>Pipeline stage failed</source>
         <translation>流水线阶段失败</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1314"/>
+        <location filename="../window.py" line="1425"/>
         <source>Task failed</source>
         <translation>任务失败</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1315"/>
+        <location filename="../window.py" line="1426"/>
         <source>Pipeline process crashed</source>
         <translation>流水线进程异常崩溃</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1316"/>
+        <location filename="../window.py" line="1427"/>
         <source>Pipeline exit code: {code}</source>
         <translation>流水线退出码：{code}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1317"/>
+        <location filename="../window.py" line="1428"/>
         <source>Could not start the pipeline process</source>
         <translation>无法启动流水线进程</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1348"/>
+        <location filename="../window.py" line="1460"/>
         <source>{status}: {error}</source>
         <translation>{status}：{error}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1357"/>
+        <location filename="../window.py" line="1472"/>
         <source>{video} — {status}</source>
         <translation>{video} — {status}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1365"/>
+        <location filename="../window.py" line="1481"/>
         <source>Select videos</source>
         <translation>选择视频</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1365"/>
+        <location filename="../window.py" line="1481"/>
         <source>Video files (*.mp4 *.mkv *.mov *.avi *.wmv *.flv *.webm *.m4v *.ts)</source>
         <translation>视频文件 (*.mp4 *.mkv *.mov *.avi *.wmv *.flv *.webm *.m4v *.ts)</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1369"/>
+        <location filename="../window.py" line="1485"/>
         <source>Select video folder</source>
         <translation>选择视频文件夹</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1374"/>
+        <location filename="../window.py" line="1490"/>
         <source>Select folder</source>
         <translation>选择目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1389"/>
-        <location filename="../window.py" line="1436"/>
+        <location filename="../window.py" line="1505"/>
+        <location filename="../window.py" line="1683"/>
         <source>Device: probing CUDA…</source>
         <translation>运行设备：正在检测 CUDA…</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1409"/>
-        <location filename="../window.py" line="1441"/>
+        <location filename="../window.py" line="1688"/>
         <source>Device: probe failed</source>
         <translation>运行设备：检测失败</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1424"/>
-        <location filename="../window.py" line="1443"/>
+        <location filename="../window.py" line="1690"/>
         <source>Device: could not parse probe result</source>
         <translation>运行设备：检测结果无法解析</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1438"/>
+        <location filename="../window.py" line="1685"/>
         <source>Device: automatic startup probe disabled</source>
         <translation>运行设备：已关闭启动时自动检测</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1506"/>
+        <location filename="../window.py" line="1903"/>
+        <location filename="../window.py" line="1949"/>
+        <location filename="../window.py" line="2373"/>
+        <source>GPU memory profile</source>
+        <translation>显存档位</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1107"/>
+        <source>12 GiB and above</source>
+        <translation>12 GiB 及以上</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1116"/>
+        <source>Subtitle output</source>
+        <translation>字幕文件去向</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1247"/>
+        <source>Profiles below 12 GiB require Anime Whisper and GalTransl 7B.</source>
+        <translation>12 GiB 以下仅支持 Anime Whisper 和 GalTransl 7B。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1624"/>
+        <source>This GPU has {total:.1f} GiB. Select a supported lower profile.</source>
+        <translation>此显卡有 {total:.1f} GiB 显存，请选择支持的较低档位。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1638"/>
+        <source>Only {free:.1f} GiB is free. This profile needs {required:.2f} GiB. Close GPU apps or choose a lower profile.</source>
+        <translation>当前可用 {free:.1f} GiB，此档需要 {required:.2f} GiB。请关闭占用显存的应用或降低档位。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1642"/>
+        <source>Could not verify CUDA memory. Refresh the device status before starting.</source>
+        <translation>无法确认 CUDA 显存，请刷新设备状态后重试。</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1662"/>
+        <source>{free:.1f} of {total:.1f} GiB free</source>
+        <translation>可用 {free:.1f} / {total:.1f} GiB</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1664"/>
+        <source>Checked before starting</source>
+        <translation>开始前检查显存</translation>
+    </message>
+    <message>
+        <location filename="../window.py" line="1753"/>
         <source>View review / terms report…</source>
         <translation>查看复核 / 术语报告…</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1510"/>
+        <location filename="../window.py" line="1757"/>
         <source>Open task output folder</source>
         <translation>打开此任务输出目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1519"/>
+        <location filename="../window.py" line="1766"/>
         <source>Retry task</source>
         <translation>重试此任务</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1525"/>
+        <location filename="../window.py" line="1777"/>
         <source>Remove from list</source>
         <translation>从列表移除</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1616"/>
+        <location filename="../window.py" line="1887"/>
+        <location filename="../window.py" line="1892"/>
         <source>No tasks</source>
         <translation>没有任务</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1616"/>
+        <location filename="../window.py" line="1887"/>
         <source>Add a video task first.</source>
         <translation>请先添加视频任务。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1626"/>
+        <location filename="../window.py" line="1908"/>
         <source>ASR batch size must be greater than 0.</source>
         <translation>ASR 批大小必须大于 0。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1627"/>
+        <location filename="../window.py" line="1910"/>
         <source>Translation context cannot be negative.</source>
         <translation>翻译上下文不能小于 0。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1628"/>
+        <location filename="../window.py" line="1911"/>
         <source>Translation batch size cannot be negative.</source>
         <translation>翻译批大小不能小于 0。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1629"/>
+        <location filename="../window.py" line="1912"/>
         <source>Maximum characters per line cannot be negative.</source>
         <translation>每行最大字符数不能小于 0。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1630"/>
+        <location filename="../window.py" line="1913"/>
         <source>Subtitle font sizes must be greater than 0.</source>
         <translation>字幕字号必须大于 0。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1631"/>
+        <location filename="../window.py" line="1914"/>
         <source>Subtitle font cannot be empty.</source>
         <translation>字幕字体不能为空。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1632"/>
+        <location filename="../window.py" line="1915"/>
         <source>The selected translation model does not support this subtitle language.</source>
         <translation>所选翻译模型不支持当前字幕语言。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1637"/>
+        <location filename="../window.py" line="1920"/>
         <source>Chinese colour</source>
         <translation>中文颜色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1637"/>
+        <location filename="../window.py" line="1920"/>
         <source>Japanese colour</source>
         <translation>日文颜色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1638"/>
+        <location filename="../window.py" line="1921"/>
         <source>Male speaker colour</source>
         <translation>男性颜色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1638"/>
+        <location filename="../window.py" line="1921"/>
         <source>Female speaker colour</source>
         <translation>女性颜色</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1643"/>
+        <location filename="../window.py" line="1926"/>
         <source>{field} must use ASS &amp;HAABBGGRR format.</source>
         <translation>{field}必须使用 ASS &amp;HAABBGGRR 格式。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1619"/>
-        <location filename="../window.py" line="1646"/>
-        <location filename="../window.py" line="1657"/>
+        <location filename="../window.py" line="1895"/>
+        <location filename="../window.py" line="1929"/>
+        <location filename="../window.py" line="1940"/>
+        <location filename="../window.py" line="1959"/>
         <source>Invalid settings</source>
         <translation>参数错误</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1620"/>
+        <location filename="../window.py" line="1896"/>
         <source>Select an output directory and a work directory.</source>
         <translation>请选择输出目录和工作目录。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1651"/>
+        <location filename="../window.py" line="1934"/>
         <source>Models incomplete</source>
         <translation>模型不完整</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1651"/>
+        <location filename="../window.py" line="1934"/>
         <source>The selected models are missing files:
 {files}</source>
         <translation>所选模型缺少文件：
 {files}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1713"/>
+        <location filename="../window.py" line="2021"/>
         <source>User guide unavailable</source>
         <translation>无法打开使用说明</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1714"/>
+        <location filename="../window.py" line="2022"/>
         <source>The local user guide could not be found.</source>
         <translation>找不到本地使用说明。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1722"/>
+        <location filename="../window.py" line="2030"/>
         <source>About jp2zh Subtitle Tool</source>
         <translation>关于 jp2zh 字幕工具</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1724"/>
+        <location filename="../window.py" line="2032"/>
         <source>&lt;b&gt;jp2zh Subtitle Tool&lt;/b&gt;&lt;br&gt;&lt;br&gt;Version: {version}&lt;br&gt;Build: {build}&lt;br&gt;&lt;br&gt;Generate Chinese or experimental English subtitles from Japanese videos with local models.&lt;br&gt;&lt;br&gt;&lt;a href=&quot;https://github.com/chubbyk-uu/jp2zh-video-subs&quot;&gt;Project on GitHub&lt;/a&gt;</source>
         <translation>&lt;b&gt;jp2zh 字幕工具&lt;/b&gt;&lt;br&gt;&lt;br&gt;版本：{version}&lt;br&gt;构建：{build}&lt;br&gt;&lt;br&gt;使用本地模型为日语视频生成中文字幕或实验性英文字幕。&lt;br&gt;&lt;br&gt;&lt;a href=&quot;https://github.com/chubbyk-uu/jp2zh-video-subs&quot;&gt;GitHub 项目主页&lt;/a&gt;</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1735"/>
+        <location filename="../window.py" line="2043"/>
         <source>Restore all defaults</source>
         <translation>恢复全部默认设置</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1736"/>
+        <location filename="../window.py" line="2044"/>
         <source>Reset all GUI settings, including window layout, paths, models, appearance, and language?</source>
         <translation>重置全部 GUI 设置，包括窗口布局、路径、模型、外观和语言吗？</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1762"/>
+        <location filename="../window.py" line="2071"/>
         <source>{count} models missing or incomplete</source>
         <translation>缺少或不完整的模型：{count} 个</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1764"/>
+        <location filename="../window.py" line="2073"/>
         <source>{count} models missing</source>
         <translation>缺少 {count} 个模型</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1774"/>
+        <location filename="../window.py" line="2085"/>
         <source>Selected model files are complete</source>
         <translation>所选模型文件完整</translation>
     </message>
     <message>
-        <location filename="../window.py" line="2008"/>
-        <source>Custom (batch size {value})</source>
-        <translation>自定义（批大小 {value}）</translation>
-    </message>
-    <message>
-        <location filename="../window.py" line="2014"/>
+        <location filename="../window.py" line="2331"/>
         <source>Task still running</source>
         <translation>任务仍在运行</translation>
     </message>
     <message>
-        <location filename="../window.py" line="2014"/>
+        <location filename="../window.py" line="2331"/>
         <source>Cancel the current task and exit?</source>
         <translation>取消当前任务并退出吗？</translation>
     </message>
     <message>
-        <location filename="../window.py" line="2031"/>
+        <location filename="../window.py" line="2366"/>
         <source>Queue finished</source>
         <translation>队列处理结束</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1001"/>
+        <location filename="../window.py" line="1044"/>
         <source>Retry failed</source>
         <translation>重试失败项</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1002"/>
+        <location filename="../window.py" line="1045"/>
         <source>Reset selected failed or cancelled tasks (or all of them) back to Waiting.</source>
         <translation>将选中的失败/已取消任务（若未选中则重置全部此类任务）重新设为等待中。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1633"/>
+        <location filename="../window.py" line="1916"/>
         <source>The selected Traditional Chinese OpenCC profile is not supported.</source>
         <translation>所选繁体中文 OpenCC 转换方案不受支持。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="1634"/>
+        <location filename="../window.py" line="1917"/>
         <source>The selected glossary file could not be found.</source>
         <translation>找不到所选的外部术语表文件。</translation>
     </message>
@@ -1549,27 +1705,27 @@ Installed models will remain. Future downloads may need to retrieve the same chu
 <context>
     <name>PipelineController</name>
     <message>
-        <location filename="../controller.py" line="81"/>
+        <location filename="../controller.py" line="145"/>
         <source>Could not write cancellation file: {error}</source>
         <translation>无法写入取消文件：{error}</translation>
     </message>
     <message>
-        <location filename="../controller.py" line="83"/>
+        <location filename="../controller.py" line="147"/>
         <source>Cancellation requested; waiting for the current stage to exit safely…</source>
         <translation>已请求取消，正在等待当前阶段安全退出……</translation>
     </message>
     <message>
-        <location filename="../controller.py" line="139"/>
+        <location filename="../controller.py" line="198"/>
         <source>▶ Starting: {video}</source>
         <translation>▶ 开始处理：{video}</translation>
     </message>
     <message>
-        <location filename="../controller.py" line="167"/>
+        <location filename="../controller.py" line="241"/>
         <source>Could not parse pipeline event: {error}</source>
         <translation>事件解析失败：{error}</translation>
     </message>
     <message>
-        <location filename="../controller.py" line="296"/>
+        <location filename="../controller.py" line="470"/>
         <source>Could not clean GUI runtime files: {error}</source>
         <translation>无法清理 GUI 运行时文件：{error}</translation>
     </message>
@@ -1577,86 +1733,88 @@ Installed models will remain. Future downloads may need to retrieve the same chu
 <context>
     <name>TaskReportDialog</name>
     <message>
-        <location filename="../window.py" line="496"/>
+        <location filename="../window.py" line="506"/>
         <source>Subtitle reports — {video}</source>
         <translation>字幕报告 — {video}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="513"/>
+        <location filename="../window.py" line="524"/>
         <source>#</source>
         <translation>序号</translation>
     </message>
     <message>
-        <location filename="../window.py" line="514"/>
+        <location filename="../window.py" line="525"/>
         <source>Time</source>
         <translation>时间轴</translation>
     </message>
     <message>
-        <location filename="../window.py" line="515"/>
+        <location filename="../window.py" line="526"/>
         <source>Japanese</source>
         <translation>日文原文</translation>
     </message>
     <message>
-        <location filename="../window.py" line="516"/>
+        <location filename="../window.py" line="527"/>
         <source>Output</source>
         <translation>译文输出</translation>
     </message>
     <message>
-        <location filename="../window.py" line="517"/>
+        <location filename="../window.py" line="528"/>
         <source>Issues</source>
         <translation>复核原因</translation>
     </message>
     <message>
-        <location filename="../window.py" line="520"/>
+        <location filename="../window.py" line="531"/>
         <source>Translation review</source>
         <translation>翻译复核报告</translation>
     </message>
     <message>
-        <location filename="../window.py" line="531"/>
+        <location filename="../window.py" line="543"/>
         <source>Terminology report</source>
         <translation>术语检查报告</translation>
     </message>
     <message>
-        <location filename="../window.py" line="535"/>
+        <location filename="../window.py" line="547"/>
         <source>Open report folder</source>
         <translation>打开报告目录</translation>
     </message>
     <message>
-        <location filename="../window.py" line="537"/>
+        <location filename="../window.py" line="549"/>
         <source>Close</source>
         <translation>关闭</translation>
     </message>
     <message>
-        <location filename="../window.py" line="554"/>
+        <location filename="../window.py" line="572"/>
         <source>Could not read review report: {error}</source>
         <translation>无法读取复核报告：{error}</translation>
     </message>
     <message>
+        <location filename="../window.py" line="566"/>
+        <location filename="../window.py" line="569"/>
         <source>Invalid review report format.</source>
         <translation>复核报告格式无效。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="562"/>
+        <location filename="../window.py" line="577"/>
         <source>{count} cues flagged for review — {path}</source>
         <translation>共 {count} 条字幕需复核 — {path}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="568"/>
+        <location filename="../window.py" line="583"/>
         <source>No cues flagged for review — {path}</source>
         <translation>没有标记为需复核的字幕 — {path}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="591"/>
+        <location filename="../window.py" line="604"/>
         <source>No translation review report available for this task.</source>
         <translation>此任务没有可用的翻译复核报告。</translation>
     </message>
     <message>
-        <location filename="../window.py" line="599"/>
+        <location filename="../window.py" line="612"/>
         <source>Could not read terminology report: {error}</source>
         <translation>无法读取术语报告：{error}</translation>
     </message>
     <message>
-        <location filename="../window.py" line="602"/>
+        <location filename="../window.py" line="615"/>
         <source>No terminology report available for this task.</source>
         <translation>此任务没有可用的术语检查报告。</translation>
     </message>

@@ -194,12 +194,14 @@ def model_specs(keys: Iterable[str]) -> tuple[ModelDownloadSpec, ...]:
 
 def required_model_keys(
     asr: str,
-    translator: str,
+    translator: str | None,
     *,
     colour_by_speaker: bool = False,
 ) -> tuple[str, ...]:
     try:
-        keys = [*MODEL_KEYS_BY_ASR[asr], *MODEL_KEYS_BY_TRANSLATOR[translator]]
+        keys = list(MODEL_KEYS_BY_ASR[asr])
+        if translator is not None:
+            keys.extend(MODEL_KEYS_BY_TRANSLATOR[translator])
     except KeyError as exc:
         raise ValueError(f"Unknown model preset: {exc.args[0]}") from exc
     if colour_by_speaker:
@@ -210,7 +212,7 @@ def required_model_keys(
 def required_model_paths(
     root: Path,
     asr: str,
-    translator: str,
+    translator: str | None,
     *,
     colour_by_speaker: bool = False,
 ) -> tuple[Path, ...]:

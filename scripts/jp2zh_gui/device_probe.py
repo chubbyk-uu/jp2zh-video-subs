@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 from portable_runtime import prepare_llama_cuda_dependencies, prepare_onnx_cuda_dependencies, project_root
@@ -34,7 +35,21 @@ def probe_onnx_device(model: Path) -> tuple[bool, str, str]:
         return False, "unavailable", f"ONNX Runtime: {type(exc).__name__}: {exc}"
 
 
-def probe_devices() -> dict[str, object]:
+def probe_cuda_memory() -> dict[str, object]:
+    from portable_runtime import prepare_windows_dll_search
+
+    prepare_windows_dll_search()
+    import torch
+
+    if not torch.cuda.is_available():
+        return {"torch_cuda": False}
+    properties = torch.cuda.get_device_properties(0)
+    free, total = torch.cuda.mem_get_info(0)
+    return {"torch_cuda": True, "gpu_name": properties.name,
+            "gpu_total_bytes": min(total, properties.total_memory), "gpu_free_bytes": free}
+
+
+def probe_devices(*, memory_only: bool = False) -> dict[str, object]:
     prepare_llama_cuda_dependencies()
     result: dict[str, object] = {
         "torch_cuda": False,
@@ -42,18 +57,20 @@ def probe_devices() -> dict[str, object]:
         "onnx_status": "unavailable",
         "llama_cuda": False,
         "gpu_name": "",
+        "gpu_total_bytes": None,
+        "gpu_free_bytes": None,
     }
     details: list[str] = []
 
     try:
-        import torch
-
-        result["torch_cuda"] = torch.cuda.is_available()
-        if result["torch_cuda"]:
-            result["gpu_name"] = torch.cuda.get_device_name(0)
+        result.update(probe_cuda_memory())
         details.append(f"PyTorch CUDA: {result['torch_cuda']}")
     except Exception as exc:  # pragma: no cover - depends on packaged runtime
         details.append(f"PyTorch: {type(exc).__name__}: {exc}")
+
+    if memory_only:
+        result["details"] = "\n".join(details)
+        return result
 
     onnx_cuda, onnx_status, onnx_detail = probe_onnx_device(
         project_root() / "models" / "whisperseg" / "model.onnx"
@@ -76,4 +93,4 @@ def probe_devices() -> dict[str, object]:
 
 
 if __name__ == "__main__":
-    print(json.dumps(probe_devices(), ensure_ascii=False))
+    print(json.dumps(probe_devices(memory_only="--memory-only" in sys.argv[1:]), ensure_ascii=True))

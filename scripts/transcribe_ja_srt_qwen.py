@@ -595,15 +595,14 @@ def sentences_from_alignment(
 
     The punctuated `result.text` is authoritative for content (no token
     concatenation artifacts); aligner characters are consumed in order only to
-    assign start/end. A 30s ASR window can merge utterances that are seconds apart
-    into one sentence; the aligner then stretches that sentence across the pause, so
-    a segment is first broken wherever consecutive characters are separated by more
-    than max_internal_gap. Each segment is then split (see _split_segment) so no cue
-    exceeds max_chars/max_duration even when Qwen emitted no punctuation.
+    assign start/end. Qwen can put separate utterances into one sentence, so a long
+    gap can mark a boundary if it was already present before character durations
+    were capped. Each segment is then split (see _split_segment) to fit the cue limits.
     """
     char_times = flatten_item_chars(time_stamps, max_char_seconds)
     char_times = source_authoritative_char_times(text, char_times, clip_duration=clip_duration,
                                                  max_char_seconds=max_char_seconds)
+    uncompressed_times = None
     units = split_into_units(text, max_chars, ellipsis_hard=ellipsis_hard_split)
     entries: list[SubtitleEntry] = []
     pos = 0
@@ -612,7 +611,8 @@ def sentences_from_alignment(
         need = len(content)
         if need == 0:
             continue
-        span = char_times[pos : pos + need]
+        unit_start = pos
+        span = char_times[unit_start : unit_start + need]
         pos += need
         if not span:
             continue
@@ -647,13 +647,22 @@ def sentences_from_alignment(
         for idx, tok in enumerate(tokens[1:], start=1):
             prev = segments[-1][-1]
             gap = tok[1] - prev[2]
-            # Optional legacy ellipsis-gap split. Anime forced alignment disables
-            # every internal-gap boundary and trusts the source punctuation instead.
+            ellipsis_boundary = not ellipsis_hard_split and "…" in prev[0]
+            gap_before_compression = gap
+            if split_internal_gaps and (
+                gap > max_internal_gap or (ellipsis_boundary and gap > ELLIPSIS_SPLIT_GAP_SECONDS)
+            ):
+                if uncompressed_times is None:
+                    uncompressed_times = source_authoritative_char_times(
+                        text, flatten_item_chars(time_stamps, math.inf),
+                        clip_duration=clip_duration, max_char_seconds=max_char_seconds,
+                    )
+                boundary = unit_start + idx
+                gap_before_compression = uncompressed_times[boundary][1] - uncompressed_times[boundary - 1][2]
             if (
                 split_internal_gaps
-                and not ellipsis_hard_split
-                and "…" in prev[0]
-                and gap > ELLIPSIS_SPLIT_GAP_SECONDS
+                and ellipsis_boundary
+                and min(gap, gap_before_compression) > ELLIPSIS_SPLIT_GAP_SECONDS
             ):
                 segments.append([tok])
                 continue
@@ -661,7 +670,7 @@ def sentences_from_alignment(
             right_text = "".join(t[0] for t in tokens[idx : min(len(tokens), idx + 8)])
             if (
                 split_internal_gaps
-                and gap > max_internal_gap
+                and min(gap, gap_before_compression) > max_internal_gap
                 and not should_keep_across_internal_gap(left_text, right_text, gap, max_internal_gap)
             ):
                 segments.append([tok])
@@ -1354,19 +1363,10 @@ def _whisperseg_context_jobs(groups: list, duration: float, args: argparse.Names
     return jobs
 
 
-def build_whisperseg_jobs(audio, samplerate: int, duration: float, args: argparse.Namespace) -> list[ChunkJob]:
-    """Short, speech-pure frames from WhisperSeg (Stage 3). Each grouped frame becomes
-    one ChunkJob spanning its speech; the frame's speech segments are stored
-    clip-relative for the collapse sentinel's VAD-guided recovery.
-
-    Semantic-scene candidates are reconciled before job creation, so cue ownership
-    is simply the canonical frame's own [start, end).
-    """
+def load_whisperseg(args: argparse.Namespace):
     from whisperseg_vad import WhisperSegVAD, resolve_model_path
 
-    if samplerate != 16000:
-        raise SystemExit("--vad-backend whisperseg requires 16 kHz audio")
-    vad = WhisperSegVAD(
+    return WhisperSegVAD(
         model_path=resolve_model_path(str(args.whisperseg_model)),
         threshold=args.whisperseg_threshold,
         max_speech_duration_s=args.whisperseg_max_speech,
@@ -1377,6 +1377,24 @@ def build_whisperseg_jobs(audio, samplerate: int, duration: float, args: argpars
         max_group_duration_s=args.whisperseg_max_group,
         chunk_threshold_s=args.whisperseg_chunk_threshold,
     )
+
+
+def build_whisperseg_jobs(audio, samplerate: int, duration: float, args: argparse.Namespace, *, vad=None) -> list[ChunkJob]:
+    """Short, speech-pure frames from WhisperSeg (Stage 3). Each grouped frame becomes
+    one ChunkJob spanning its speech; the frame's speech segments are stored
+    clip-relative for the collapse sentinel's VAD-guided recovery.
+
+    Semantic-scene candidates are reconciled before job creation, so cue ownership
+    is simply the canonical frame's own [start, end).
+    """
+    if samplerate != 16000:
+        raise ValueError("--vad-backend whisperseg requires 16 kHz audio")
+    if vad is None:
+        owned_vad = load_whisperseg(args)
+        try:
+            return build_whisperseg_jobs(audio, samplerate, duration, args, vad=owned_vad)
+        finally:
+            owned_vad.cleanup()
     if getattr(args, "scene_backend", "none") == "semantic":
         # Cut acoustic-texture scenes first, then run WhisperSeg per scene so frames
         # never cross a scene boundary (frame times shifted back to absolute).
@@ -1432,7 +1450,6 @@ def build_whisperseg_jobs(audio, samplerate: int, duration: float, args: argpars
         )
     else:
         groups = vad.segment(audio, samplerate)
-    vad.cleanup()
     boundary_counts: dict[str, int] = {}
     for group in groups:
         reason = _whisperseg_group_boundary_reason(group, "right")
@@ -2064,44 +2081,23 @@ def clear_failed_cuda_batch() -> None:
         torch.cuda.empty_cache()
 
 
-def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list[ChunkResult], dict]:
-    """anime-whisper text + standalone Qwen forced aligner, two-phase (generate-all then
-    align-all). Reuses the existing VAD clip construction; WhisperSeg/semantic are Stage 3/4.
-
-    Phase 1 loads anime-whisper and transcribes each clip to text (cleaned). Phase 2
-    either builds vad_only timestamps from VAD regions (WJ anime preset) or unloads it,
-    loads the standalone aligner, aligns every non-empty clip, then runs the collapse
-    sentinel / recovery before the shared chunk_entries shaping.
-    """
+def load_anime_text_model(args: argparse.Namespace):
     import torch
     from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-    audio, samplerate = load_full_audio(args.audio)
-    duration = audio.shape[0] / float(samplerate)
-    if args.vad_chunks:
-        jobs = build_whisperseg_jobs(audio, samplerate, duration, args)
-        mode = "whisperseg"
-    else:
-        jobs = build_fixed_jobs(duration, args)
-        mode = "fixed"
-
-    if (args.context or "").strip():
-        print("warning: --context is ignored by anime-whisper (model constraint: no initial prompt)", flush=True)
-
-    text_batch_size = int(getattr(args, "text_batch_size", 0)) or int(args.batch_size)
-    print(
-        f"anime ASR: audio={duration / 60.0:.1f}min mode={mode} clips={len(jobs)} "
-        f"text_batch={text_batch_size} align_batch={args.batch_size} "
-        f"timestamp_mode={args.timestamp_mode} model={args.text_model}",
-        flush=True,
-    )
-
     gen_dtype = torch.float16 if "cuda" in str(args.device) else torch.float32
 
-    # ---- Phase 1: generate all clip texts ----
     model_path = str(Path(args.text_model).expanduser())
     processor = WhisperProcessor.from_pretrained(model_path)
-    text_model = WhisperForConditionalGeneration.from_pretrained(model_path, dtype=gen_dtype).to(args.device)
+    model = WhisperForConditionalGeneration.from_pretrained(model_path, dtype=gen_dtype).to(args.device)
+    return processor, model, gen_dtype
+
+
+def generate_anime_text(args, audio, samplerate, jobs, loaded_model, check_cancelled=None):
+    import torch
+
+    processor, text_model, gen_dtype = loaded_model
+    text_batch_size = int(getattr(args, "text_batch_size", 0)) or int(args.batch_size)
     if torch.cuda.is_available() and "cuda" in str(args.device):
         torch.cuda.reset_peak_memory_stats(args.device)
     max_tokens = min(int(args.max_new_tokens), 444)
@@ -2112,6 +2108,8 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
         processor=processor,
         text_model=text_model,
     ) -> list[str]:
+        if check_cancelled is not None:
+            check_cancelled()
         clips = [
             audio[int(job.start * samplerate) : int(job.end * samplerate)]
             for job in batch_jobs
@@ -2164,11 +2162,58 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
         if torch.cuda.is_available() and "cuda" in str(args.device)
         else None
     )
+    return raw_texts, text_batch_splits, text_generation_seconds, text_generation_peak_allocated_mib
+
+
+def load_anime_aligner(args: argparse.Namespace):
+    import torch
+    from qwen_asr.inference.qwen3_forced_aligner import Qwen3ForcedAligner
+
+    return Qwen3ForcedAligner.from_pretrained(
+        str(args.forced_aligner), dtype=getattr(torch, args.dtype), device_map=args.device,
+    )
+
+
+def transcribe_anime(args: argparse.Namespace, *, prepared_jobs=None, prepared_text=None, aligner_for_file=None, check_cancelled=None) -> tuple[list[SubtitleEntry], list[ChunkResult], dict]:
+    """anime-whisper text + standalone Qwen forced aligner, two-phase (generate-all then
+    align-all). Reuses the existing VAD clip construction; WhisperSeg/semantic are Stage 3/4.
+
+    Phase 1 loads anime-whisper and transcribes each clip to text (cleaned). Phase 2
+    either builds vad_only timestamps from VAD regions (WJ anime preset) or unloads it,
+    loads the standalone aligner, aligns every non-empty clip, then runs the collapse
+    sentinel / recovery before the shared chunk_entries shaping.
+    """
+    import torch
+
+    audio, samplerate = load_full_audio(args.audio)
+    duration = audio.shape[0] / float(samplerate)
+    if prepared_jobs is not None:
+        jobs, mode = prepared_jobs
+    elif args.vad_chunks:
+        jobs = build_whisperseg_jobs(audio, samplerate, duration, args)
+        mode = "whisperseg"
+    else:
+        jobs = build_fixed_jobs(duration, args)
+        mode = "fixed"
+
+    if (args.context or "").strip():
+        print("warning: --context is ignored by anime-whisper (model constraint: no initial prompt)", flush=True)
+
+    text_batch_size = int(getattr(args, "text_batch_size", 0)) or int(args.batch_size)
+    print(
+        f"anime ASR: audio={duration / 60.0:.1f}min mode={mode} clips={len(jobs)} "
+        f"text_batch={text_batch_size} align_batch={args.batch_size} "
+        f"timestamp_mode={args.timestamp_mode} model={args.text_model}",
+        flush=True,
+    )
+
+    if prepared_text is None:
+        loaded_model = load_anime_text_model(args)
+        prepared_text = generate_anime_text(args, audio, samplerate, jobs, loaded_model, check_cancelled)
+        del loaded_model
+        clear_failed_cuda_batch()
+    raw_texts, text_batch_splits, text_generation_seconds, text_generation_peak_allocated_mib = prepared_text
     clean_texts = [anime_clean_text(raw) for raw in raw_texts]
-    del generate_text_batch, text_model, processor
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
     job_items: dict[int, list] = {}
     job_sentinel: dict[int, dict] = {}
@@ -2183,17 +2228,15 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
             job_sentinel[i] = {"status": "N/A", "reason": "vad_only"}
             job_recovery[i] = {"applied": False, "strategy": "vad_only"}
         print(f"[anime-vad-only] timed {len(idxs)} non-empty clips from VAD regions", flush=True)
-    else:
+    elif idxs:
         # ---- Phase 2: align all non-empty clips ----
-        from qwen_asr.inference.qwen3_forced_aligner import Qwen3ForcedAligner
-
-        aligner = Qwen3ForcedAligner.from_pretrained(
-            str(args.forced_aligner), dtype=getattr(torch, args.dtype), device_map=args.device,
-        )
+        aligner = (aligner_for_file or load_anime_aligner)(args)
         aligner_language = qwen_aligner_language(getattr(args, "language", None))
         t1 = time.time()
 
         def align_batch(gi):
+            if check_cancelled is not None:
+                check_cancelled()
             clips = [(audio[int(jobs[i].start * samplerate) : int(jobs[i].end * samplerate)], samplerate) for i in gi]
             return aligner.align(audio=clips, text=[clean_texts[i] for i in gi], language=[aligner_language] * len(gi))
 
@@ -2223,9 +2266,8 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
             clear_oom=clear_failed_cuda_batch, on_success=record_alignment, collect_outputs=False,
         )
         del aligner
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if aligner_for_file is None:
+            clear_failed_cuda_batch()
 
     # ---- Build entries + raw dump ----
     entries: list[SubtitleEntry] = []
@@ -2307,19 +2349,12 @@ def transcribe_anime(args: argparse.Namespace) -> tuple[list[SubtitleEntry], lis
     return entries, chunk_results, raw
 
 
-def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list[ChunkResult], dict]:
-    if getattr(args, "text_backend", "qwen") == "anime":
-        return transcribe_anime(args)
-    # Imported here so the pure helpers (filters, chunking) stay importable in
-    # environments without the GPU stack, e.g. the pytest suite.
+def load_qwen_model(args: argparse.Namespace):
     import torch
     from qwen_asr import Qwen3ASRModel
 
     use_vad_only = getattr(args, "timestamp_mode", "aligner_fallback") == "vad_only"
-    audio, samplerate = load_full_audio(args.audio)
-    duration = audio.shape[0] / float(samplerate)
-    jobs, mode = build_qwen_jobs(audio, samplerate, duration, args)
-    model = Qwen3ASRModel.from_pretrained(
+    return Qwen3ASRModel.from_pretrained(
         str(args.model),
         dtype=getattr(torch, args.dtype),
         device_map=args.device,
@@ -2331,6 +2366,27 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
             device_map=args.device,
         ),
     )
+
+
+def transcribe_qwen(args: argparse.Namespace, *, prepared_jobs=None, model_for_file=None, prepared_text=None, aligner_for_file=None, check_cancelled=None) -> tuple[list[SubtitleEntry], list[ChunkResult], dict]:
+    if getattr(args, "text_backend", "qwen") == "anime":
+        if prepared_jobs is None and check_cancelled is None:
+            return transcribe_anime(args)
+        return transcribe_anime(
+            args, prepared_jobs=prepared_jobs, prepared_text=prepared_text,
+            aligner_for_file=aligner_for_file, check_cancelled=check_cancelled,
+        )
+    # Imported here so the pure helpers (filters, chunking) stay importable in
+    # environments without the GPU stack, e.g. the pytest suite.
+    import torch
+
+    use_vad_only = getattr(args, "timestamp_mode", "aligner_fallback") == "vad_only"
+    audio, samplerate = load_full_audio(args.audio)
+    duration = audio.shape[0] / float(samplerate)
+    jobs, mode = (
+        build_qwen_jobs(audio, samplerate, duration, args) if prepared_jobs is None else prepared_jobs
+    )
+    model = (model_for_file or load_qwen_model)(args)
     generation_config = apply_qwen_generation_config(model, args)
 
     entries: list[SubtitleEntry] = []
@@ -2365,6 +2421,8 @@ def transcribe_qwen(args: argparse.Namespace) -> tuple[list[SubtitleEntry], list
         added = 0
 
         def infer(group):
+            if check_cancelled is not None:
+                check_cancelled()
             clips = [(audio[int(j.start * samplerate) : int(j.end * samplerate)], samplerate) for j in group]
             token_budget = qwen_batch_token_budget(group, args)
             original_max_tokens = getattr(model, "max_new_tokens", None)
@@ -2589,8 +2647,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    args = build_parser().parse_args()
+def transcribe_file(args: argparse.Namespace, *, prepared_jobs=None, model_for_file=None, prepared_text=None, aligner_for_file=None, check_cancelled=None) -> None:
     raw = json.loads(args.from_raw.read_text(encoding="utf-8")) if args.from_raw is not None else None
     normalize_runtime_args(args, raw)
 
@@ -2610,7 +2667,13 @@ def main() -> None:
         chunk_results = []
         print(f"Replayed {len(raw['chunks'])} chunks from {args.from_raw}", flush=True)
     else:
-        entries, chunk_results, raw = transcribe_qwen(args)
+        if prepared_jobs is None and model_for_file is None and check_cancelled is None:
+            entries, chunk_results, raw = transcribe_qwen(args)
+        else:
+            entries, chunk_results, raw = transcribe_qwen(
+                args, prepared_jobs=prepared_jobs, model_for_file=model_for_file, prepared_text=prepared_text,
+                aligner_for_file=aligner_for_file, check_cancelled=check_cancelled,
+            )
         if args.raw_output:
             args.raw_output.parent.mkdir(parents=True, exist_ok=True)
             args.raw_output.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
@@ -2621,6 +2684,8 @@ def main() -> None:
             samples = ", ".join(entry.text[:24] for entry in filtered[:5])
             print(f"Filtered Qwen ASR hallucinations/noise: {len(filtered)} ({samples})", flush=True)
     entries = finalize_qwen_entries(entries, args)
+    if check_cancelled is not None:
+        check_cancelled()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     write_entries(entries, args.output)
 
@@ -2685,6 +2750,10 @@ def main() -> None:
     )
     print(f"Wrote: {args.output}", flush=True)
     print(f"Meta: {meta_output}", flush=True)
+
+
+def main() -> None:
+    transcribe_file(build_parser().parse_args())
 
 
 if __name__ == "__main__":

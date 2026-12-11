@@ -74,16 +74,18 @@ def test_main_window_has_model_and_cleanup_choices(tmp_path):
     try:
         assert window.asr_combo.count() == 2
         assert window.translator_combo.count() == 2
-        assert window.target_language_combo.count() == 3
+        assert window.target_language_combo.count() == 4
+        assert window.target_language_combo.findData("ja") >= 0
         assert window.cleanup_combo.count() == 3
         assert window.cleanup_combo.findData(CleanupPolicy.FINAL_ONLY.value) >= 0
         assert window.minimumSize().toTuple() == (1280, 720)
         assert window.size().toTuple() == (1280, 720)
-        assert window.asr_batch_combo.currentData() == 24
-        assert [window.asr_batch_combo.itemData(i) for i in range(4)] == [24, 16, 8, 4]
+        assert window.vram_combo.currentData() == 12
+        assert [window.vram_combo.itemData(i) for i in range(4)] == [12, 10, 8, 6]
         assert not window.advanced_dialog.isVisible()
         assert window.colour_buttons["zh"].text().startswith("#")
         assert window.bilingual_check.isChecked()
+        assert not window.japanese_check.isChecked()
         assert window.copy_check.isChecked()
         assert not window.recursive_check.isChecked()
         assert not window.resume_check.isChecked()
@@ -486,8 +488,10 @@ def test_saved_settings_restore_in_new_window(tmp_path):
     settings = window_settings(tmp_path)
     first = MainWindow(settings=settings)
     try:
-        first._set_asr_batch_value(13)
+        first._set_combo_value(first.vram_combo, 8)
+        first._vram_profile_selected(first.vram_combo.currentIndex())
         first.quality_check.setChecked(True)
+        first.japanese_check.setChecked(True)
         first.resume_check.setChecked(True)
         first.cleanup_combo.setCurrentIndex(first.cleanup_combo.findData(CleanupPolicy.FINAL_ONLY.value))
         first.context_spin.setValue(9)
@@ -501,8 +505,12 @@ def test_saved_settings_restore_in_new_window(tmp_path):
 
     second = MainWindow(settings=settings)
     try:
-        assert second.asr_batch_combo.currentData() == 13
+        assert second.vram_combo.currentData() == 8
         assert second.quality_check.isChecked()
+        assert second.japanese_check.isChecked()
+        assert "--output-japanese" in second._config_from_ui().build_command(
+            tmp_path / "clip.mp4", tmp_path / "events", tmp_path / "cancel"
+        )
         assert second.resume_check.isChecked()
         assert second.cleanup_combo.currentData() == CleanupPolicy.FINAL_ONLY.value
         assert second.context_spin.value() == 9
@@ -513,6 +521,38 @@ def test_saved_settings_restore_in_new_window(tmp_path):
         assert "已关闭启动时自动检测" in second.device_status_label.text()
     finally:
         second.close()
+
+
+def test_japanese_only_gui_disables_translation_controls_and_remembers_selection(tmp_path):
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    window = MainWindow(settings=settings)
+    try:
+        window._set_combo_value(window.target_language_combo, TargetLanguage.TRADITIONAL_CHINESE.value)
+        window._set_combo_value(window.translator_combo, TranslatorPreset.SAKURA.value)
+        window.japanese_check.setChecked(True)
+        window._set_combo_value(window.target_language_combo, "ja")
+        for widget in (window.translator_combo, window.bilingual_check, window.japanese_check,
+                       window.speaker_check, window.advanced_button):
+            assert not widget.isEnabled()
+        assert window.quality_check.isEnabled() and window.copy_check.isEnabled()
+        config = window._config_from_ui()
+        assert config.japanese_only and config.active_translator is None
+        command = config.build_command(tmp_path / "a.mp4", tmp_path / "events", tmp_path / "cancel")
+        assert "--japanese-only" in command and "--output-japanese" not in command
+    finally:
+        window.close()
+    reopened = MainWindow(settings=settings)
+    try:
+        assert reopened.target_language_combo.currentData() == "ja"
+        assert not reopened.translator_combo.isEnabled()
+        reopened._set_combo_value(reopened.target_language_combo, TargetLanguage.TRADITIONAL_CHINESE.value)
+        assert reopened.translator_combo.isEnabled()
+        assert reopened.translator_combo.currentData() == TranslatorPreset.SAKURA.value
+        assert reopened.japanese_check.isChecked()
+    finally:
+        reopened.close()
 
 
 def test_advanced_dialog_cancel_restores_snapshot(tmp_path, monkeypatch):
@@ -555,6 +595,188 @@ def test_missing_model_files_blocks_start_and_shows_paths(tmp_path, monkeypatch)
         assert shown == [("模型不完整", f"所选模型缺少文件：\n{missing}")]
     finally:
         window.close()
+
+
+@pytest.mark.parametrize("total,free,starts", [(8, 7, False), (12, 6, False), (12, 9, True)])
+def test_start_checks_fresh_gpu_capacity_and_free_memory(tmp_path, monkeypatch, total, free, starts):
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    settings.setValue("vram_profile", 12)
+    window = MainWindow(settings=settings)
+    video = tmp_path / "dialogue.mp4"
+    video.touch()
+    window.add_paths([video])
+    window.output_edit.setText(str(tmp_path / "out"))
+    window.work_edit.setText(str(tmp_path / "work"))
+    probes, launched, warnings = [], [], []
+    monkeypatch.setattr(window_module, "missing_model_files", lambda _config: [])
+    monkeypatch.setattr(window, "_start_device_probe", lambda *, memory_only: probes.append(memory_only))
+    monkeypatch.setattr(window.controller, "start", lambda *_: launched.append(True))
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    try:
+        window._start()
+        assert probes == [True] and not launched
+        window._last_device_data = {
+            "torch_cuda": True, "gpu_total_bytes": total * 1024**3, "gpu_free_bytes": free * 1024**3,
+        }
+        window._start_after_probe = False
+        window._start(check_memory=True)
+        assert bool(launched) is starts
+        assert bool(warnings) is not starts
+        assert window.vram_combo.currentData() == 12
+    finally:
+        window.close()
+
+
+def test_profile_disables_incompatible_choices_without_switching_selections(tmp_path):
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    window = MainWindow(settings=settings)
+    try:
+        set_value = window._set_combo_value
+        set_value(window.asr_combo, "qwen")
+        set_value(window.translator_combo, "sakura")
+        set_value(window.vram_combo, 8)
+        assert window.asr_combo.currentData() == "qwen"
+        assert window.translator_combo.currentData() == "sakura"
+        for combo, item in ((window.asr_combo, "qwen"), (window.translator_combo, "sakura"),
+                            (window.target_language_combo, TargetLanguage.ENGLISH.value)):
+            row = combo.findData(item)
+            assert not combo.model().item(row).isEnabled()
+            assert "12 GiB" in combo.itemText(row)
+        assert not window.start_button.isEnabled()
+        set_value(window.asr_combo, "anime")
+        set_value(window.target_language_combo, "ja")
+        assert window.start_button.isEnabled() and not window.translator_combo.isEnabled()
+        set_value(window.target_language_combo, TargetLanguage.SIMPLIFIED_CHINESE.value)
+        assert window.translator_combo.currentData() == "sakura" and not window.start_button.isEnabled()
+        set_value(window.translator_combo, "galtransl")
+        window._last_device_data = {
+            "torch_cuda": True, "gpu_total_bytes": 8 * 1024**3, "gpu_free_bytes": 5 * 1024**3,
+        }
+        window._update_vram_note()
+        assert window.start_button.isEnabled()
+        assert not window.vram_combo.model().item(window.vram_combo.findData(12)).isEnabled()
+        assert "#a56500" in window.vram_note.styleSheet()
+    finally:
+        window.close()
+
+
+def test_output_summary_follows_mode_and_ass_controls_speaker_model(tmp_path):
+    application()
+    window = MainWindow(settings=window_settings(tmp_path))
+    try:
+        window.speaker_check.setChecked(True)
+        window.japanese_check.setChecked(True)
+        assert window._config_from_ui().uses_speaker_colours
+        assert window.guidance_label.text().splitlines()[0].endswith(".zh-s.srt, .zh-s.ass, .ja.srt")
+        assert window.guidance_label.text().splitlines()[1].endswith(".zh-s.ass, .ja.srt")
+        window.bilingual_check.setChecked(False)
+        assert not window.speaker_check.isEnabled()
+        assert not window._config_from_ui().uses_speaker_colours
+        assert window.guidance_label.text().splitlines()[1].endswith(".zh-s.srt, .ja.srt")
+        window._set_combo_value(window.target_language_combo, "ja")
+        assert window.guidance_label.text().splitlines()[0].endswith(" · .ja.srt")
+        window.copy_check.setChecked(False)
+        assert len(window.guidance_label.text().splitlines()) == 2
+        assert ".ja.srt" not in window.guidance_label.text().splitlines()[1]
+    finally:
+        window.close()
+
+
+def test_completed_task_can_be_requeued_without_touching_its_output(tmp_path):
+    from jp2zh_gui.models import TaskStatus
+
+    application()
+    window = MainWindow(settings=window_settings(tmp_path))
+    try:
+        video = tmp_path / "clip.mp4"
+        video.touch()
+        window.add_paths([video])
+        existing = tmp_path / "clip.ja.srt"
+        existing.write_bytes(b"subtitle")
+        window.tasks[0].status = TaskStatus.COMPLETED
+        window.tasks[0].outputs["ja_srt"] = existing
+        window._retry_single_row(0, completed=True)
+        assert window.tasks[0].status == TaskStatus.WAITING
+        assert existing.read_bytes() == b"subtitle"
+    finally:
+        window.close()
+
+
+def test_continue_gpu_pause_checks_memory_and_only_retries_interrupted_failure(tmp_path, monkeypatch):
+    from jp2zh_gui.models import TaskStatus
+
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    window = MainWindow(settings=settings)
+    try:
+        for filename in ("interrupted.mp4", "unrelated.mp4", "pending.mp4", "completed.mp4"):
+            video = tmp_path / filename
+            video.touch()
+            window.add_paths([video])
+        interrupted, unrelated, pending, completed = window.tasks
+        interrupted.status = unrelated.status = TaskStatus.FAILED
+        completed.status = TaskStatus.COMPLETED
+        window.controller._gpu_memory_failed = True
+        window.controller._interrupted_task_ids.add(interrupted.task_id)
+        interrupted.gpu_interrupted = True
+        window._last_device_data = {
+            "torch_cuda": True, "gpu_total_bytes": 16 * 1024**3, "gpu_free_bytes": 3 * 1024**3,
+        }
+        started, probes, warnings = [], [], []
+        monkeypatch.setattr(window_module, "missing_model_files", lambda _config: [])
+        monkeypatch.setattr(window, "_start_device_probe", lambda **kwargs: probes.append(kwargs))
+        monkeypatch.setattr(window.controller, "start", lambda tasks, config: started.append((tasks, config)))
+        monkeypatch.setattr(QMessageBox, "warning", lambda *_args: warnings.append(True))
+        window.output_edit.setText(str(tmp_path / "out"))
+        window.work_edit.setText(str(tmp_path / "work"))
+        window._update_start_actions()
+        assert not window.continue_button.isHidden() and window.continue_button.isEnabled()
+        window.continue_button.click()
+        assert probes == [{"memory_only": True}] and window._continue_gpu_after_probe
+        window._start_after_probe = False
+        window._start(check_memory=True, continue_gpu=True)
+        assert warnings and not started and interrupted.status == TaskStatus.FAILED
+        window._last_device_data["gpu_free_bytes"] = 12 * 1024**3
+        window._start(check_memory=True, continue_gpu=True)
+        assert started[-1][1].resume and not window.resume_check.isChecked()
+        assert [task.status for task in (interrupted, unrelated, pending, completed)] == [
+            TaskStatus.WAITING, TaskStatus.FAILED, TaskStatus.WAITING, TaskStatus.COMPLETED,
+        ]
+    finally:
+        window.close()
+
+
+def test_gpu_continue_is_available_after_reopening(tmp_path, monkeypatch):
+    from jp2zh_gui.models import TaskStatus
+
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    window = MainWindow(settings=settings)
+    try:
+        video = tmp_path / "clip.mp4"
+        video.touch()
+        window.add_paths([video])
+        task = window.tasks[0]
+        task.status = TaskStatus.FAILED
+        window.controller._gpu_memory_failed = True
+        window.controller._interrupted_task_ids.add(task.task_id)
+        monkeypatch.setattr(QMessageBox, "warning", lambda *_args: None)
+        window._queue_finished()
+        assert not window.continue_button.isHidden()
+    finally:
+        window.close()
+    reopened = MainWindow(settings=settings)
+    try:
+        assert reopened.tasks[0].gpu_interrupted
+        assert not reopened.continue_button.isHidden()
+    finally:
+        reopened.close()
 
 
 def test_settings_actions_open_config_and_local_guide(tmp_path, monkeypatch):

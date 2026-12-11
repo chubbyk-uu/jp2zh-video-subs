@@ -99,8 +99,8 @@ def test_runtime_language_switch_preserves_values_and_rerenders_tasks(tmp_path):
         assert window.target_language_combo.itemText(english_index) == "英文（實驗性）"
         assert window.open_work_button.text() == "開啟工作資料夾"
         assert window.open_output_button.text() == "開啟輸出資料夾"
-        assert "工作資料夾" in window.guidance_label.text()
         assert "輸出資料夾" in window.guidance_label.text()
+        assert ".zh-s.srt" in window.guidance_label.text()
         assert window.language_actions["zh_TW"].isChecked()
     finally:
         window.close()
@@ -131,16 +131,16 @@ def test_english_main_window_fits_key_labels_at_1280_width(tmp_path):
         assert window.target_language_combo.geometry().top() == window.translator_combo.geometry().top()
         for widget in (window.recursive_check, window.resume_check, window.copy_check, window.speaker_check):
             assert widget.sizeHint().width() <= widget.width(), widget.text()
-        assert window.batch_note.sizeHint().width() <= window.batch_note.width()
-        assert window.asr_batch_combo.toolTip().count("\n") == 1
-        assert "<br>" not in window.asr_batch_combo.toolTip()
+        assert window.vram_label.x() == window.bilingual_check.x() == window.copy_check.x()
+        assert window.vram_label.text().endswith(":")
+        assert window.vram_note.sizeHint().width() <= window.vram_note.width()
+        assert window.vram_combo.toolTip()
         assert all(
-            window.asr_batch_combo.fontMetrics().horizontalAdvance(
-                window.asr_batch_combo.itemText(index)
-            ) + 40 <= window.asr_batch_combo.width()
-            for index in range(window.asr_batch_combo.count())
+            window.vram_combo.fontMetrics().horizontalAdvance(
+                window.vram_combo.itemText(index)
+            ) + 30 <= window.vram_combo.width()
+            for index in range(window.vram_combo.count())
         )
-        assert window.asr_batch_combo.width() <= 210
         assert {
             widget.height()
             for widget in (

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import os
 import shutil
 import sys
 from dataclasses import replace
@@ -10,6 +11,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+
+from atomic_io import atomic_write_text
+from pipeline_runtime import is_gpu_memory_error
 
 from .models import GuiConfig, GuiTask, PIPELINE_SCRIPT, PROJECT_ROOT, TaskStatus
 from .process_utils import hide_windows_console
@@ -21,6 +25,7 @@ class PipelineController(QObject):
     overall_progress_changed = Signal(int)
     running_changed = Signal(bool)
     queue_finished = Signal()
+    staged_progress = Signal(str, int, int)
 
     def __init__(
         self,
@@ -43,6 +48,12 @@ class PipelineController(QObject):
         self._event_buffer = b""
         self._stop_after_current = False
         self._runtime_dir: Path | None = None
+        self._batch_tasks: dict[str, GuiTask] = {}
+        self._stage_done: dict[str, set[str]] = {}
+        self._fast_completed: set[str] = set()
+        self._batch_error = ""
+        self._gpu_memory_failed = False
+        self._interrupted_task_ids: set[str] = set()
         self._event_timer = QTimer(self)
         self._event_timer.setInterval(100)
         self._event_timer.timeout.connect(self._read_events)
@@ -50,6 +61,14 @@ class PipelineController(QObject):
     @property
     def is_running(self) -> bool:
         return self._runtime_dir is not None
+
+    @property
+    def gpu_memory_failed(self) -> bool:
+        return self._gpu_memory_failed
+
+    @property
+    def interrupted_task_ids(self) -> frozenset[str]:
+        return frozenset(self._interrupted_task_ids)
 
     def start(self, tasks: list[GuiTask], config: GuiConfig) -> None:
         if self.is_running:
@@ -62,18 +81,63 @@ class PipelineController(QObject):
         self.tasks = tasks
         self.config = config
         self._stop_after_current = False
+        self._gpu_memory_failed = False
+        self._interrupted_task_ids.clear()
         runtime_dir = config.work_dir / ".gui" / uuid4().hex
         runtime_dir.mkdir(parents=True, exist_ok=True)
         self._runtime_dir = runtime_dir
         self.running_changed.emit(True)
-        self._start_next_task()
+        if config.staged_queue:
+            try:
+                self._start_staged_queue()
+            except (OSError, ValueError, RuntimeError):
+                self._finish_queue()
+                raise
+        else:
+            self._start_next_task()
+
+    def _start_staged_queue(self) -> None:
+        self._stage_done.clear()
+        self._fast_completed.clear()
+        self._batch_error = ""
+        self._batch_tasks = {
+            str(task.task_id): task for task in self.tasks
+            if task.status == TaskStatus.WAITING and task.source_available
+        }
+        if not self._batch_tasks:
+            self._finish_queue()
+            return
+        assert self._runtime_dir is not None
+        manifest = self._runtime_dir / "queue.json"
+        self.event_path = self._runtime_dir / "queue.events.jsonl"
+        self.cancel_path = self._runtime_dir / "queue.cancel.requested"
+        atomic_write_text(manifest, json.dumps({
+            "schema_version": 1, "run_id": self._runtime_dir.name,
+            "tasks": [{"task_id": task_id, "video": str(task.video)}
+                      for task_id, task in self._batch_tasks.items()],
+        }, ensure_ascii=False))
+        first_task = next(iter(self._batch_tasks.values()))
+        command = self.config.build_command(
+            first_task.video, self.event_path, self.cancel_path,
+            python_executable=self.python_executable, pipeline_script=self.pipeline_script,
+        )
+        command[2:3] = ["--queue-manifest", str(manifest), "--extract-workers",
+                         str(self.config.extraction_workers), "--reuse-asr-models",
+                         "--queue-parent-pid", str(os.getpid())]
+        if not self.config.japanese_only:
+            command.append("--reuse-translation-model")
+        self._launch(command)
 
     def cancel(self) -> None:
         if not self.is_running:
             return
+        already_requested = self._stop_after_current
         self._stop_after_current = True
-        if self.current_task is None or self.cancel_path is None:
+        if self.cancel_path is None:
             return
+        if self._batch_tasks and self.process is not None and not already_requested:
+            process = self.process
+            QTimer.singleShot(30000, lambda: self._stop_hung_staged_process(process))
         try:
             self.cancel_path.parent.mkdir(parents=True, exist_ok=True)
             self.cancel_path.touch(exist_ok=True)
@@ -81,6 +145,10 @@ class PipelineController(QObject):
             self.log_received.emit("\n" + self.tr("Could not write cancellation file: {error}").format(error=exc) + "\n")
             return
         self.log_received.emit("\n" + self.tr("Cancellation requested; waiting for the current stage to exit safely…") + "\n")
+
+    def _stop_hung_staged_process(self, process: QProcess) -> None:
+        if self.process is process and self._stop_after_current and process.state() != QProcess.ProcessState.NotRunning:
+            process.kill()
 
     def _start_next_task(self) -> None:
         if self._stop_after_current:
@@ -127,6 +195,13 @@ class PipelineController(QObject):
             python_executable=self.python_executable,
             pipeline_script=self.pipeline_script,
         )
+        self.log_received.emit("\n" + self.tr("▶ Starting: {video}").format(video=task.video) + "\n")
+        self._launch(command)
+
+    def _launch(self, command: list[str]) -> None:
+        self._log_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._event_offset = 0
+        self._event_buffer = b""
         process = QProcess(self)
         hide_windows_console(process)
         process.setWorkingDirectory(str(PROJECT_ROOT))
@@ -136,7 +211,6 @@ class PipelineController(QObject):
         process.errorOccurred.connect(self._process_error)
         self.process = process
         self._event_timer.start()
-        self.log_received.emit("\n" + self.tr("▶ Starting: {video}").format(video=task.video) + "\n")
         process.start(command[0], command[1:])
 
     def _read_process_output(self) -> None:
@@ -169,11 +243,29 @@ class PipelineController(QObject):
             self._apply_event(payload)
 
     def _apply_event(self, payload: dict) -> None:
-        task = self.current_task
+        if self._batch_tasks:
+            if self._runtime_dir is None or payload.get("run_id") != self._runtime_dir.name:
+                return
+            if payload.get("event") == "batch_failed" and payload.get("error"):
+                self._batch_error = str(payload["error"])
+                self.log_received.emit(self._batch_error + "\n")
+            task = self._batch_tasks.get(payload.get("task_id"))
+        else:
+            task = self.current_task
+        if payload.get("error_key") == "gpu_memory" or (
+            payload.get("event") in ("stage_failed", "job_failed")
+            and is_gpu_memory_error(str(payload.get("error") or ""))
+        ):
+            self._gpu_memory_failed = True
+            if task is not None:
+                self._interrupted_task_ids.add(task.task_id)
         if task is None:
             return
         event = payload.get("event")
-        if event == "stage_started":
+        if event == "job_started":
+            task.status = TaskStatus.RUNNING
+        elif event == "stage_started":
+            task.status = TaskStatus.RUNNING
             task.stage = payload.get("stage")
             task.stage_index = int(payload.get("stage_index", task.stage_index))
             task.stage_total = int(payload.get("stage_total", task.stage_total))
@@ -193,7 +285,10 @@ class PipelineController(QObject):
             task.detail_args = dict(payload.get("status_args") or task.detail_args)
             task.detail = str(payload.get("status") or task.detail)
         elif event in ("stage_completed", "stage_skipped"):
-            task.stage = payload.get("stage")
+            stage = payload.get("stage")
+            if self.config.japanese_only and event == "stage_skipped" and stage in ("translate", "ass"):
+                return
+            task.stage = stage
             task.stage_index = int(payload.get("stage_index", task.stage_index))
             task.stage_total = int(payload.get("stage_total", task.stage_total))
             task.completed_stages = max(task.completed_stages, task.stage_index)
@@ -209,12 +304,37 @@ class PipelineController(QObject):
         elif event == "job_completed":
             task.outputs = {key: Path(value) for key, value in payload.get("outputs", {}).items()}
             task.review_count = int(payload.get("review_count", 0))
+            task.no_japanese_cues = bool(payload.get("no_japanese_cues", False))
+            if self._batch_tasks:
+                if task.stage is None:
+                    self._fast_completed.add(str(task.task_id))
+                task.status = TaskStatus.COMPLETED
         elif event == "stage_warning":
             task.review_count = int(payload.get("review_count", 0))
+        elif event == "job_cancelled":
+            task.status = TaskStatus.CANCELLED
         elif event == "job_failed":
+            if self._batch_tasks:
+                task.status = TaskStatus.FAILED
             task.error_key = "job_failed"
             task.error = str(payload.get("error") or "")
         self.task_updated.emit(task)
+        if self._batch_tasks and (stage := payload.get("stage")):
+            finished = self._stage_done.setdefault(stage, set())
+            if event in ("stage_completed", "stage_skipped", "stage_failed"):
+                finished.add(str(task.task_id))
+            excluded = sum(
+                1
+                for tid, item in self._batch_tasks.items()
+                if tid in self._fast_completed
+                or (
+                    item.status in (TaskStatus.FAILED, TaskStatus.CANCELLED)
+                    and tid not in finished
+                    and item.stage != stage
+                )
+            )
+            active_total = max(len(finished), len(self._batch_tasks) - excluded)
+            self.staged_progress.emit(stage, len(finished), active_total)
         self._emit_overall_progress()
 
     def _process_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
@@ -224,6 +344,9 @@ class PipelineController(QObject):
             self.log_received.emit(tail)
         self._read_events(final=True)
         self._event_timer.stop()
+        if self._batch_tasks:
+            self._finish_staged_queue(exit_code, exit_status)
+            return
         task = self.current_task
         if task is not None:
             if exit_status == QProcess.ExitStatus.CrashExit:
@@ -248,9 +371,57 @@ class PipelineController(QObject):
             process.deleteLater()
         self.current_task = None
         self._emit_overall_progress()
-        QTimer.singleShot(0, self._start_next_task)
+        if self._gpu_memory_failed and task is not None and task.status == TaskStatus.FAILED:
+            self._interrupted_task_ids.add(task.task_id)
+            self._finish_queue()
+        else:
+            QTimer.singleShot(0, self._start_next_task)
+
+    def _finish_staged_queue(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+        cancelled = exit_code == 130 or self._stop_after_current
+        has_failed = any(task.status == TaskStatus.FAILED for task in self._batch_tasks.values())
+        fail_waiting = (
+            not cancelled
+            and not self._gpu_memory_failed
+            and (
+                exit_code == 0
+                or exit_status == QProcess.ExitStatus.CrashExit
+                or bool(self._batch_error)
+                or (exit_code != 0 and not has_failed)
+            )
+        )
+        for task in self._batch_tasks.values():
+            if task.status not in (TaskStatus.RUNNING, TaskStatus.WAITING):
+                continue
+            if cancelled:
+                if task.status == TaskStatus.RUNNING:
+                    task.status = TaskStatus.CANCELLED
+            elif self._gpu_memory_failed and task.status == TaskStatus.RUNNING and not task.error:
+                self._interrupted_task_ids.add(task.task_id)
+                task.reset_for_retry()
+            elif task.status == TaskStatus.RUNNING or fail_waiting:
+                task.status = TaskStatus.FAILED
+                if exit_status == QProcess.ExitStatus.CrashExit:
+                    task.error_key = "process_crashed"
+                elif not self._batch_error and exit_code not in (0, -1):
+                    task.error_key = "exit_code"
+                    task.error_args = {"code": exit_code}
+                else:
+                    task.error_key = "job_failed"
+                task.error = task.error or self._batch_error
+            self.task_updated.emit(task)
+        if self.process is not None:
+            self.process.deleteLater()
+        self._finish_queue()
 
     def _process_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.FailedToStart and self._batch_tasks:
+            for task in self._batch_tasks.values():
+                task.status = TaskStatus.FAILED
+                task.error_key = "failed_to_start"
+                self.task_updated.emit(task)
+            self._finish_staged_queue(-1, QProcess.ExitStatus.NormalExit)
+            return
         if error != QProcess.ProcessError.FailedToStart or self.current_task is None:
             return
         task = self.current_task
@@ -273,6 +444,9 @@ class PipelineController(QObject):
         self.overall_progress_changed.emit(round(total / len(self.tasks)))
 
     def _finish_queue(self) -> None:
+        self._batch_tasks.clear()
+        self._stage_done.clear()
+        self._fast_completed.clear()
         self._event_timer.stop()
         self.process = None
         self.current_task = None

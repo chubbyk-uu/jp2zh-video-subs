@@ -333,3 +333,25 @@ def test_display_coverage_uses_union_not_sum_of_overlapping_cues(tmp_path):
     assert metrics["overlapping_display_s"] == 5
     assert metrics["display_coverage_in_srt_span"] == 1
     assert "display_coverage_in_srt_span: 100.0%" in report
+
+
+def test_staged_quality_metrics_are_idempotent(tmp_path, monkeypatch):
+    import json
+    import sys
+
+    import quality_report
+
+    source = tmp_path / "sample.ja.srt"
+    target = tmp_path / "sample.zh-s.srt"
+    metrics = tmp_path / "metrics.jsonl"
+    for path in (source, target):
+        path.write_text("1\n00:00:00,000 --> 00:00:01,000\nSample\n")
+    monkeypatch.setattr(sys, "argv", [
+        "quality", "--ja-srt", str(source), "--target-srt", str(target),
+        "--metrics-jsonl", str(metrics), "--metrics-key", "same-job-and-input",
+    ])
+    quality_report.main()
+    quality_report.main()
+    rows = [json.loads(line) for line in metrics.read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["run_key"] == "same-job-and-input"

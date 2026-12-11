@@ -250,3 +250,88 @@ def test_custom_glossary_cli_flag_overrides_and_replaces_terms(monkeypatch, tmp_
     assert entries_only[0].text == "和主人说话。"
     report_only = output_only.with_suffix(".terms.txt").read_text(encoding="utf-8")
     assert "No terminology issues detected." in report_only
+
+
+def test_staged_translation_loads_once_resets_each_video_and_closes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from pipeline_runtime import CancellationToken
+    from staged_translation import StagedTranslation
+    from translate_srt_galtransl import build_parser
+
+    model_path = tmp_path / "model.gguf"
+    model_path.touch()
+    calls = []
+
+    class FakeModel:
+        def reset_for_file(self, seed):
+            calls.append(("reset", seed))
+
+        def close(self):
+            calls.append(("close",))
+
+    def load_model(args):
+        calls.append(("load", args.model_path))
+        return FakeModel()
+
+    def translate_file(args, model_for_file, check_cancelled, report):
+        check_cancelled()
+        model_for_file(args)
+        calls.append(("translate", args.input.name))
+        if args.input.name == "bad.srt":
+            raise ValueError("invalid video subtitle")
+
+    module = SimpleNamespace(build_parser=build_parser, load_model=load_model, translate_file=translate_file)
+    monkeypatch.setattr("staged_translation.importlib.import_module", lambda _: module)
+    with StagedTranslation("galtransl") as session:
+        for source, seed in (("A", 12), ("bad", 99), ("B", 34)):
+            argv = [f"{source}.srt", "--output", "out.srt", "--model-path", str(model_path), "--seed", str(seed)]
+            if source == "bad":
+                with pytest.raises(ValueError, match="invalid video subtitle"):
+                    session.translate(argv, CancellationToken(), lambda _: None)
+            else:
+                session.translate(argv, CancellationToken(), lambda _: None)
+    assert calls == [
+        ("load", model_path), ("reset", 12), ("translate", "A.srt"),
+        ("reset", 99), ("translate", "bad.srt"), ("reset", 34), ("translate", "B.srt"), ("close",),
+    ]
+
+
+def test_translation_llama_reset_clears_kv_and_restores_initial_seed():
+    from types import SimpleNamespace
+
+    from translation_llm import LLAMA_DEFAULT_SEED, TranslationLlama
+
+    calls = []
+    fake = SimpleNamespace(
+        reset=lambda: calls.append("reset"),
+        _ctx=SimpleNamespace(kv_cache_clear=lambda: calls.append("kv")),
+        set_cache=lambda value: calls.append(("cache", value)),
+        set_seed=lambda value: calls.append(("seed", value)),
+    )
+    TranslationLlama.reset_for_file(fake, 0)
+    assert calls == ["reset", "kv", ("cache", None), ("seed", LLAMA_DEFAULT_SEED)]
+
+
+def test_staged_translation_rejects_replaced_weights(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from pipeline_runtime import CancellationToken
+    from staged_translation import StagedTranslation, TranslationSessionError
+    from translate_srt_galtransl import build_parser
+
+    model_path = tmp_path / "model.gguf"
+    model_path.write_bytes(b"original")
+    model = SimpleNamespace(reset_for_file=lambda _: None, close=lambda: None)
+    module = SimpleNamespace(
+        build_parser=build_parser, load_model=lambda _: model,
+        translate_file=lambda args, model_for_file, *_: model_for_file(args),
+    )
+    monkeypatch.setattr("staged_translation.importlib.import_module", lambda _: module)
+    argv = ["input.srt", "--output", "output.srt", "--model-path", str(model_path)]
+    with StagedTranslation("galtransl") as session:
+        session.translate(argv, CancellationToken(), lambda _: None)
+        model_path.write_bytes(b"different model")
+        with pytest.raises(TranslationSessionError, match="configuration changed"):
+            session.translate(argv, CancellationToken(), lambda _: None)
+        assert session.model is None
