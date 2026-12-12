@@ -1926,6 +1926,16 @@ def test_japanese_only_skips_translation_and_resumes_after_cleanup(tmp_path, mon
             "--work-dir", str(work), "--output-dir", str(out), "--event-log", str(event_log),
             "--target-language", "zh-Hant", "--translator", "sugoi",
             "--glossary", str(tmp_path / "missing.txt"), "--quality-report"]
+    anime_dir = tmp_path / "anime-model"
+    anime_dir.mkdir()
+    (anime_dir / "model.safetensors").write_bytes(b"anime")
+    whisperseg_model = tmp_path / "whisperseg.onnx"
+    whisperseg_model.write_bytes(b"whisperseg")
+    aligner_dir = tmp_path / "aligner"
+    aligner_dir.mkdir()
+    (aligner_dir / "model.safetensors").write_bytes(b"aligner")
+    monkeypatch.setattr(pipeline, "QWEN_ALIGNER_MODEL", aligner_dir)
+    args += ["--anime-text-model", str(anime_dir), "--anime-whisperseg-model", str(whisperseg_model)]
     if staged:
         manifest = tmp_path / "queue.json"
         manifest.write_text(json.dumps({"schema_version": 1, "run_id": "test",
