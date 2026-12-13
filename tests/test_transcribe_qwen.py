@@ -2302,3 +2302,35 @@ def test_transcribe_anime_skips_aligner_load_when_no_speech_clips(monkeypatch):
     assert entries == []
     assert chunks == []
     assert raw["text_batch_splits"] == 0
+
+
+def test_qwen_short_reply_survives_final_overlap_trim():
+    from transcribe_ja_srt_qwen import finalize_qwen_entries
+
+    raw = _aligned_raw("待って。", [{"text": "待って", "start": 1.76, "end": 2.0}], backend="qwen")
+    raw["chunks"][0].update(end=2.0, keep_hi=2.0)
+    second = _aligned_raw("どうしたの？", [{"text": "どうしたの", "start": 0, "end": 1.2}], backend="qwen")
+    second["chunks"][0].update(start=2.0, keep_lo=2.0)
+    raw["chunks"].extend(second["chunks"])
+    cues = entries_from_raw(raw, _shaping_args(text_backend="qwen", min_duration=0.8))
+    args = _finalize_args("--min-cue-seconds", "0.3")
+    result = finalize_qwen_entries(cues, args)
+    assert [c.text for c in result] == ["待って。", "どうしたの？"]
+    assert result[0].end == result[1].start == 2.0
+    for noise in ("あ…", "…", "♪"):
+        cues = [SubtitleEntry(0, 0.8, noise), SubtitleEntry(0.1, 1.0, "次。")]
+        assert [e.text for e in finalize_qwen_entries(cues, args)] == ["次。"]
+
+
+@pytest.mark.parametrize("cap", [8.0, 4.0])
+def test_scene_reconciliation_limits_continuous_speech_without_gaps(cap):
+    groups = _reconcile_semantic_scene_groups(
+        [(0, [SpeechSegment(12.7, 20.35, "audio_end", 13.0, 20.35)]),
+         (1, [SpeechSegment(19.65, 27.3, "silence", 19.65, 27.0)])],
+        max_group_duration_s=10.0, chunk_threshold_s=0.5, hard_max_speech_s=cap,
+    )
+    assert groups[0][0].start == 12.7 and groups[-1][-1].end == 27.3
+    assert all(group[-1].speech_end - group[0].speech_start <= cap for group in groups)
+    for first, second in zip(groups, groups[1:]):
+        assert first[-1].end == second[0].start
+        assert first.right_boundary_reason == second.left_boundary_reason == "hard_max_speech"

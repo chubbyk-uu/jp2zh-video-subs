@@ -100,7 +100,10 @@ Sugoi and should be reviewed manually. To keep a Japanese SRT alongside a transl
 **Also save Japanese SRT**.
 
 Choose a **GPU memory profile** that fits your card. Profiles below 12 GiB support Anime
-transcription and GalTransl translation. For multiple videos, **Process queue by stage**
+transcription and GalTransl translation. The experimental 4 GiB profile requires sm_75
+or newer and 3 GiB free at job start. The CPU handles most translation layers, which
+slows translation. Japanese-only output skips translation.
+For multiple videos, **Process queue by stage**
 groups audio extraction, transcription, and translation to reduce repeated model loading.
 
 5. Verify downloads

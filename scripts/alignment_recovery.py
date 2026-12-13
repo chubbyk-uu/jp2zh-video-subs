@@ -104,7 +104,7 @@ def assess_alignment_quality(
     last_end = words[-1].get("end", 0.0)
     word_span_sec = max(0.0, last_end - first_start)
     coverage_ratio = word_span_sec / scene_duration_sec if scene_duration_sec > 0 else 0.0
-    aggregate_cps = char_count / word_span_sec if word_span_sec > 0 else float("inf")
+    aggregate_cps = char_count / word_span_sec if word_span_sec > 0 else None
 
     zero_position_count = sum(
         1 for w in words if w.get("start", 0.0) == 0.0 and w.get("end", 0.0) == 0.0
@@ -134,7 +134,7 @@ def assess_alignment_quality(
     if coverage_ratio < _COVERAGE_RATIO_THRESHOLD:
         collapsed = True
         triggers.append("coverage")
-    if aggregate_cps > _AGGREGATE_CPS_THRESHOLD:
+    if aggregate_cps is None or aggregate_cps > _AGGREGATE_CPS_THRESHOLD:
         collapsed = True
         triggers.append("cps")
     if word_span_sec < _WORD_SPAN_THRESHOLD:

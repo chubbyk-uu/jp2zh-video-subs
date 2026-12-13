@@ -17,7 +17,7 @@ Windows 绿色包内置 Python、FFmpeg 和 CUDA 运行库。从 `.7z.001` 解�
 
 ![Windows 简体中文界面，选用 8 GiB 显存档位、按阶段处理整队列，并同时保存日文 SRT](docs/images/gui-zh-cn.png)
 
-上图使用演示任务，展示从 v0.1.4 开始提供的显存档位、按阶段队列和日文 SRT。
+上图使用演示任务。v0.1.5 新增 **4 GiB 显存档位（试用）**，可用 Anime 听写日文，或搭配 GalTransl 7B 翻译中文。翻译主要由 CPU 计算，速度较慢。请先查看 [显卡要求与档位选择](docs/WINDOWS.md)。
 
 ## 命令行快速上手
 

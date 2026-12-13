@@ -14,6 +14,9 @@ class VramProfile:
     translation_gpu_layers: int | None = None
     translation_ubatch: int | None = None
     minimum_free_mib: int = 7168
+    anime_free_mib: int = 4096
+    anime_dtype: str | None = None
+    anime_reload_free_mib: int | None = None
 
 
 VRAM_PROFILES = {
@@ -23,6 +26,11 @@ VRAM_PROFILES = {
     # ~4250 MiB with 18 layers. Keep the admission thresholds above both.
     8: VramProfile(translation_ubatch=128),
     6: VramProfile(asr_batch_size=8, translation_gpu_layers=18, minimum_free_mib=5120),
+    # Windows dialogue runs added ~2.3 GiB for ASR and ~1.8 GiB for translation.
+    # Use FP16 for the aligner across the tier, including sm_75 devices.
+    4: VramProfile(asr_batch_size=4, translation_gpu_layers=6, translation_ubatch=128,
+                   minimum_free_mib=2560, anime_free_mib=3072, anime_dtype="float16",
+                   anime_reload_free_mib=2560),
 }
 
 
@@ -31,19 +39,26 @@ def profile_supports_models(profile: int, asr: str, translator: str | None) -> b
 
 
 def profile_fits_capacity(profile: int, total_bytes: int) -> bool:
-    # Drivers may reserve a portion of a nominal 6/8/10/12 GiB card.
+    # Drivers may reserve a portion of a card's nominal capacity.
     return total_bytes >= (profile * 1024 - 256) * MIB
 
 
 def minimum_free_mib(profile: int, asr: str, translator: str | None) -> int:
     return max(
-        asr_free_mib(asr),
+        asr_free_mib(profile, asr),
         translation_free_mib(profile, translator) if translator is not None else 0,
     )
 
 
-def asr_free_mib(asr: str) -> int:
-    return 4096 if asr == "anime" else 11264
+def asr_free_mib(profile: int, asr: str, *, reload_model: bool = False) -> int:
+    if asr != "anime":
+        return 11264
+    settings = VRAM_PROFILES[profile]
+    # After the initial admission check, the shared process retains its CUDA
+    # context. Loading the next model added ~2 GiB after releasing the last.
+    if reload_model and settings.anime_reload_free_mib is not None:
+        return settings.anime_reload_free_mib
+    return settings.anime_free_mib
 
 
 def translation_free_mib(profile: int, translator: str) -> int:

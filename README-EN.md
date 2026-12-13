@@ -17,7 +17,7 @@ The Windows portable package includes Python, FFmpeg, and the CUDA runtime. Extr
 
 ![Windows GUI in English with Japanese SRT only selected at the 6 GiB GPU memory profile](docs/images/gui-en.png)
 
-The screenshot shows demo jobs and the GPU memory profile and Japanese-only output added in v0.1.4.
+The screenshot shows demo jobs. The **experimental 4 GiB profile** in v0.1.5 supports Anime transcription and optional Chinese translation with GalTransl 7B. The CPU handles most translation layers, so translation takes longer. See the [Windows guide for GPU requirements](docs/WINDOWS-EN.md).
 
 ## Command-line quick start
 

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import wave
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields
@@ -50,6 +51,7 @@ from pipeline_runtime import (
     PIPELINE_STAGES,
     VIDEO_EXTENSIONS,
     PipelineCancelled,
+    UnsupportedGpuError,
     is_gpu_memory_error,
 )
 from portable_runtime import project_root, scripts_dir
@@ -94,7 +96,7 @@ SUGOI_MODEL = PROJECT_ROOT / "models" / "Sugoi-14B-Ultra-GGUF" / "Sugoi-14B-Ultr
 ANIME_PREFIX_SKIP = {"language", "min_cue_seconds", "text_backend"}
 CLEANUP_POLICIES = ("keep_all", "delete_audio", "final_only")
 MANIFEST_SCHEMA = 2
-QWEN_ASR_PROCESSING_SCHEMA = "asr-scene-timestamps-6"
+ASR_PROCESSING_SCHEMA = "asr-scene-timestamps-7"
 FFMPEG_AUDIO_SETTINGS = {
     "channels": 1,
     "sample_rate": 16000,
@@ -137,17 +139,55 @@ def _terminate_process(proc: subprocess.Popen, timeout: float = 5.0) -> None:
         proc.wait()
 
 
-def check_profile_memory(args: argparse.Namespace, stage: str, cancel_token: CancellationToken) -> None:
+def _failure_fields(exc: BaseException) -> dict[str, str]:
+    fields = {"error": str(exc)}
+    if isinstance(exc, Exception) and is_gpu_memory_error(exc):
+        fields["error_key"] = "gpu_memory"
+    return fields
+
+
+def _log_failure(job: VideoJob, phase: str, exc: BaseException) -> None:
+    # Event files are temporary. Retain the complete exception chain even when
+    # the shared session has already closed its log or the GUI has exited.
+    try:
+        with (job.job_dir / "pipeline.log").open("a", encoding="utf-8", errors="replace") as handle:
+            handle.write(f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} FAILED {phase} ===\n")
+            traceback.print_exception(exc, file=handle)
+    except OSError:
+        pass  # A full work disk must not mask the original exception.
+
+
+def check_profile_memory(
+    args: argparse.Namespace, stage: str, cancel_token: CancellationToken, log: JobLog | None = None,
+) -> None:
     profile = getattr(args, "vram_profile", None)
     if profile is None:
         return
+    # The ASR device override only moves the Torch models. WhisperSeg and
+    # translation still use the default GPU. Serial ASR can use both devices.
+    devices = [0]
+    if stage not in ("translate", "whisperseg"):
+        config = asr_config_for_command(args)
+        match = re.fullmatch(r"cuda:(\d+)", str(config.device))
+        if match and (selected := int(match[1])):
+            devices = [0, selected] if stage == "asr" and config.vad_chunks else [selected]
     required = (
-        asr_free_mib(args.asr) if stage == "asr" else translation_free_mib(profile, args.translator)
+        translation_free_mib(profile, args.translator) if stage == "translate"
+        else asr_free_mib(profile, args.asr, reload_model=stage in ("anime_text", "anime_aligner"))
     )
+    for device_index in devices:
+        _check_gpu_memory(profile, stage, device_index, required, cancel_token, log)
+
+
+def _check_gpu_memory(
+    profile: int, stage: str, device_index: int, required: int, cancel_token: CancellationToken,
+    log: JobLog | None,
+) -> None:
     cancel_token.raise_if_cancelled()
     probe = SCRIPTS_DIR / "jp2zh_gui" / "device_probe.py"
     with subprocess.Popen(
-        [sys.executable, str(probe), "--memory-only"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        [sys.executable, str(probe), "--memory-only", "--device-index", str(device_index)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     ) as process:
         deadline = time.monotonic() + 30
@@ -155,7 +195,7 @@ def check_profile_memory(args: argparse.Namespace, stage: str, cancel_token: Can
             while True:
                 cancel_token.raise_if_cancelled()
                 try:
-                    output, _ = process.communicate(timeout=0.2)
+                    output, stderr = process.communicate(timeout=0.2)
                     break
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= deadline:
@@ -174,16 +214,27 @@ def check_profile_memory(args: argparse.Namespace, stage: str, cancel_token: Can
             if isinstance(candidate, dict) and "torch_cuda" in candidate:
                 data = candidate
                 break
+    if data and data.get("unsupported_sm"):
+        raise UnsupportedGpuError(
+            f"GPU sm_{data['unsupported_sm']} is incompatible with this build "
+            f"(minimum sm_{data['minimum_sm']})"
+        )
     if not data or not data["torch_cuda"]:
+        if log is not None:
+            reason = data.get("details") if data else stderr.decode("utf-8", errors="replace").strip()
+            log.print(f"CUDA probe failed (exit {process.returncode}): {reason}")
         raise GpuMemoryError("Could not verify available CUDA memory")
     total = data.get("gpu_total_bytes")
     free = data.get("gpu_free_bytes")
     if type(total) is not int or type(free) is not int or not 0 <= free <= total:
         raise GpuMemoryError("Could not verify available CUDA memory")
+    if log is not None:
+        log.print(f"{stage}: profile={profile} GiB, free={free // MIB}/{total // MIB} MiB, "
+                  f"required={required} MiB, device=cuda:{device_index}")
     if not profile_fits_capacity(profile, total):
         raise GpuMemoryError(f"{profile} GiB profile selected, GPU capacity is {total // MIB} MiB")
     if free < required * MIB:
-        raise GpuMemoryError(f"{stage}: {free // MIB} MiB free, {required} MiB required")
+        raise GpuMemoryError(f"{stage} on cuda:{device_index}: {free // MIB} MiB free, {required} MiB required")
 
 
 def run(
@@ -336,9 +387,26 @@ def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
 def read_json_object(path: Path) -> dict[str, object] | None:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def read_translation_review(output: Path) -> dict | None:
+    review = read_json_object(translation_review_path(output))
+    if review is None:
+        return None
+    count, cues = review.get("review_count"), review.get("cues")
+    if type(count) is not int or not isinstance(cues, list) or count != len(cues):
+        return None
+    return review if all(isinstance(cue, dict) for cue in cues) else None
+
+
+def require_translation_review(output: Path) -> dict:
+    review = read_translation_review(output)
+    if review is None:
+        raise ValueError(f"Missing or invalid translation review: {translation_review_path(output)}")
+    return review
 
 
 def hashed_output_identity(path: Path) -> dict[str, object]:
@@ -363,7 +431,7 @@ def output_identity_matches(path: Path, stored: object) -> bool:
 def srt_cue_count(path: Path) -> int:
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         return -1
     return sum(1 for line in text.splitlines() if "-->" in line)
 
@@ -561,13 +629,25 @@ def asr_provenance(
     models: dict[str, object] | None = None,
 ) -> dict[str, object]:
     cfg = asr_config_for_command(args)
+    # Re-extracting a deleted WAV changes mtime, even for identical PCM. Bind
+    # recognition to the verified source and extraction settings plus WAV bytes.
+    audio_input = hashed_output_identity(audio)
+    origin = read_json_object(audio_manifest_path(audio))
+    if getattr(args, "queue_manifest", None) is not None and (
+        origin is None or origin.get("output") != audio_input
+    ):
+        raise RuntimeError(f"Audio changed after extraction: {audio}")
+    audio_input.pop("mtime_ns")
+    if origin:
+        audio_input["source"] = origin.get("input")
+        audio_input["extraction"] = origin.get("settings")
     payload: dict[str, object] = {
         "schema": MANIFEST_SCHEMA,
         "stage": "asr",
-        "processing_schema": QWEN_ASR_PROCESSING_SCHEMA if args.asr == "qwen" else "asr-scene-timestamps-5",
+        "processing_schema": ASR_PROCESSING_SCHEMA,
         "backend": args.asr,
         "settings": asdict(cfg),
-        "input": hashed_output_identity(audio),
+        "input": audio_input,
         "models": dict(models) if models is not None else asr_models_identity(args),
     }
     if ja_srt is not None:
@@ -600,7 +680,7 @@ def asr_provenance_matches(
         return False
     try:
         return stored == asr_provenance(args, audio, ja_srt, meta_output)
-    except OSError:
+    except (OSError, RuntimeError):
         return False
 
 
@@ -936,7 +1016,7 @@ def run_pipeline(
             except PipelineCancelled:
                 raise
             except Exception as exc:  # noqa: BLE001
-                if not continue_on_error or is_gpu_memory_error(exc):
+                if not continue_on_error or isinstance(exc, UnsupportedGpuError) or is_gpu_memory_error(exc):
                     raise
                 failures.append((job, exc))
     except BaseException:
@@ -1026,6 +1106,8 @@ def asr_config_for_command(args: argparse.Namespace) -> QwenAsrConfig | AnimeAsr
         }
         if profile is not None:
             overrides["text_batch_size"] = 0
+            if profile.anime_dtype is not None:
+                overrides["dtype"] = profile.anime_dtype
         return config_from_prefixed(
             args,
             AnimeAsrConfig,
@@ -1413,7 +1495,7 @@ def run_stage_command(
         events.emit("stage_cancelled", **fields)
         raise
     except Exception as exc:
-        events.emit("stage_failed", error=str(exc), **fields)
+        events.emit("stage_failed", **_failure_fields(exc), **fields)
         raise
     if emit_completed:
         events.emit("stage_completed", **fields)
@@ -1485,7 +1567,11 @@ def process_asr_stage(
         log.print(f"Resume: skipping transcription, reusing {ja_srt}")
         events.emit("stage_skipped", reason="resume", **_stage_fields(video, job_index, job_total, "asr"))
     else:
-        check_profile_memory(args, "asr", cancel_token)
+        try:
+            check_profile_memory(args, "asr", cancel_token, log)
+        except (GpuMemoryError, UnsupportedGpuError) as exc:
+            events.emit("stage_failed", **_failure_fields(exc), **_stage_fields(video, job_index, job_total, "asr"))
+            raise
         asr_manifest.unlink(missing_ok=True)
         try:
             models = asr_models_identity(args)
@@ -1500,11 +1586,18 @@ def process_asr_stage(
             video,
             job_index,
             job_total,
+            emit_completed=False,
         )
-        if models is None:
-            write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta)
-        else:
-            write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta, models)
+        fields = _stage_fields(video, job_index, job_total, "asr")
+        try:
+            if models is None:
+                write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta)
+            else:
+                write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta, models)
+        except Exception as exc:
+            events.emit("stage_failed", **_failure_fields(exc), **fields)
+            raise
+        events.emit("stage_completed", **fields)
 
 
 def process_video_stages(
@@ -1602,17 +1695,26 @@ def process_translation_stage(
                         and candidate.get("clean") is True
                         and output_identity_matches(raw_path, candidate.get("srt"))
                         and output_identity_matches(raw_review, candidate.get("review"))
+                        and (read_translation_review(raw_path) or {}).get("review_count") == 0
                         and (candidate.get("terms") is None
                              or output_identity_matches(raw_terms, candidate["terms"]))):
                     raw_record = candidate
             except (OSError, ValueError):
                 pass
+
+    def verify_translation_inputs() -> None:
+        if raw_identity is not None:
+            model = translate_backend(args)[1]
+            if (model_identity(model) if model.exists() else None) != raw_identity.get("model"):
+                raise TranslationSessionError("Translation model changed during translation")
+            verify_stage_files({translate_input_srt: raw_identity["input"]})
+
     translate_fields = _stage_fields(video, job_index, job_total, "translate")
     deferred_translate_event: str | None = None
     if (
         args.resume
         and translation_is_complete(output, translate_input_srt)
-        and not (read_json_object(translation_review_path(output)) or {}).get("review_count", 0)
+        and (read_translation_review(output) or {}).get("review_count") == 0
         and translation_provenance_matches(
             translation_manifest, args, translate_input_srt, output
         )
@@ -1643,7 +1745,7 @@ def process_translation_stage(
             events.emit("stage_cancelled", **translate_fields)
             raise
         except Exception as exc:
-            events.emit("stage_failed", error=str(exc), **translate_fields)
+            events.emit("stage_failed", **_failure_fields(exc), **translate_fields)
             raise
         glossary_identity = getattr(args, "queue_glossary_identity", None)
         translation_ran = True
@@ -1652,7 +1754,11 @@ def process_translation_stage(
         source_cue_count = srt_cue_count(translate_input_srt)
         if (getattr(args, "vram_profile", None) is not None and source_cue_count
                 and (translation_session is None or translation_session.model is None)):
-            check_profile_memory(args, "translate", cancel_token)
+            try:
+                check_profile_memory(args, "translate", cancel_token, log)
+            except (GpuMemoryError, UnsupportedGpuError) as exc:
+                events.emit("stage_failed", **_failure_fields(exc), **translate_fields)
+                raise
         translation_manifest.unlink(missing_ok=True)
         deferred_translate_event = "stage_completed"
         with ExitStack() as stack:
@@ -1690,12 +1796,13 @@ def process_translation_stage(
             )
             try:
                 if staged_output is not None:
+                    verify_translation_inputs()
                     if not staged_output.is_file() or srt_cue_count(staged_output) != source_cue_count:
                         raise ValueError("Translation did not preserve the Japanese subtitle count")
                     cancel_token.raise_if_cancelled()
                     staged_review = translation_review_path(staged_output)
-                    review_content = read_json_object(staged_review)
-                    if review_content is not None and raw_identity is not None:
+                    review_content = require_translation_review(staged_output)
+                    if raw_identity is not None:
                         raw_manifest.unlink(missing_ok=True)
                         atomic_copy_file(staged_output, raw_path)
                         atomic_copy_file(staged_review, raw_review)
@@ -1709,11 +1816,7 @@ def process_translation_stage(
                             "clean": review_content.get("review_count") == 0,
                         })
                     staged_output.replace(translated_output)
-                    staged_review = translation_review_path(staged_output)
-                    if staged_review.is_file():
-                        staged_review.replace(translation_review_path(translated_output))
-                    else:
-                        translation_review_path(translated_output).unlink(missing_ok=True)
+                    staged_review.replace(translation_review_path(translated_output))
                     for command in translate_post_commands:
                         run(command, log, cancel_token)
                 if terms_path is not None and staged_report is not None and staged_report.is_file():
@@ -1724,7 +1827,7 @@ def process_translation_stage(
                 events.emit("stage_cancelled", **translate_fields)
                 raise
             except Exception as exc:
-                events.emit("stage_failed", error=str(exc), **translate_fields)
+                events.emit("stage_failed", **_failure_fields(exc), **translate_fields)
                 raise
         translation_ran = True
 
@@ -1754,8 +1857,8 @@ def process_translation_stage(
                     f"two lines of {wrap_max_chars} characters; kept as balanced two-line subtitles."
                 )
         review_source = translated_output if translation_ran else output
-        review = read_json_object(translation_review_path(review_source)) or {}
-        review_count = int(review.get("review_count", 0))
+        review = require_translation_review(review_source)
+        review_count = review["review_count"]
         if review_source != output and review:
             if review_count:
                 from opencc import OpenCC
@@ -1764,6 +1867,7 @@ def process_translation_stage(
                     if isinstance(cue.get("output"), str):
                         cue["output"] = converter.convert(cue["output"])
             atomic_write_json(translation_review_path(output), review)
+        verify_translation_inputs()
         if review_count:
             translation_manifest.unlink(missing_ok=True)
             log.print(f"Translation needs review: {review_count} cues; {translation_review_path(output)}")
@@ -1784,7 +1888,7 @@ def process_translation_stage(
         raise
     except Exception as exc:
         if deferred_translate_event is not None:
-            events.emit("stage_failed", error=str(exc), **translate_fields)
+            events.emit("stage_failed", **_failure_fields(exc), **translate_fields)
         raise
 
     if deferred_translate_event == "stage_skipped":
@@ -1843,6 +1947,8 @@ def finished_job_key(
         settings[batch_key] = None if args.asr == "anime" and profile.asr_batch_size == 24 else profile.asr_batch_size
         if settings.get("anime_text_batch_size") is not None:
             settings["anime_text_batch_size"] = None
+        if args.asr == "anime" and profile.anime_dtype is not None:
+            settings["anime_dtype"] = profile.anime_dtype
         if not japanese_only and profile.translation_gpu_layers is not None:
             settings["translation_gpu_layers"] = profile.translation_gpu_layers
         if not japanese_only and profile.translation_ubatch is not None:
@@ -1881,13 +1987,30 @@ def finished_job_key(
         "models": models,
         "glossary": glossary_identity,
     }
-    if args.asr == "qwen":
-        key["asr_processing_schema"] = QWEN_ASR_PROCESSING_SCHEMA
+    key["asr_processing_schema"] = ASR_PROCESSING_SCHEMA
     return key
 
 
 def finished_job_path(job: VideoJob, target_language: str = TargetLanguage.SIMPLIFIED_CHINESE.value) -> Path:
     return job.job_dir / f"{job.video.stem}.{target_language}.finished.json"
+
+
+def verify_stage_files(files: dict[Path, dict | None]) -> None:
+    """Validate artifacts captured at the producing stage, before consuming them."""
+    for path, expected in files.items():
+        if (hashed_output_identity(path) if path.is_file() else None) != expected:
+            raise RuntimeError(f"Stage output changed during the queue: {path}")
+
+
+def verify_staged_source(video: Path, audio: Path) -> None:
+    record = read_json_object(audio_manifest_path(audio))
+    if record is None or file_stat_identity(video) != record.get("input"):
+        raise RuntimeError(f"Source video changed after extraction: {video}")
+    expected = record.get("output")
+    if not isinstance(expected, dict) or any(
+        expected.get(key) != value for key, value in file_stat_identity(audio).items()
+    ):
+        raise RuntimeError(f"Audio changed after extraction: {audio}")
 
 
 def process_output_stages(
@@ -1903,8 +2026,13 @@ def process_output_stages(
     job_index: int,
     job_total: int,
     asr_prepared: bool,
+    stage_files: dict[Path, dict | None] | None = None,
 ) -> None:
     cancel_token.raise_if_cancelled()
+    if asr_prepared:
+        verify_staged_source(video, audio)
+        verify_stage_files(stage_files or {})
+    output.parent.mkdir(parents=True, exist_ok=True)
     translate_input_srt = ja_srt
     target_language = job_output_language(args)
     translated_output = (
@@ -1912,7 +2040,7 @@ def process_output_stages(
         if target_language == TargetLanguage.TRADITIONAL_CHINESE.value else output
     )
     target_srt = None if target_language == "ja" else output
-    review_count = int((read_json_object(translation_review_path(output)) or {}).get("review_count", 0)) if target_srt else 0
+    review_count = require_translation_review(output)["review_count"] if target_srt else 0
     subtitles = subtitle_output_paths(output, args)
     def build_artifact(
         stage: str,
@@ -1995,6 +2123,9 @@ def process_output_stages(
     else:
         events.emit("stage_skipped", reason="disabled", **_stage_fields(video, job_index, job_total, "quality"))
 
+    if asr_prepared:
+        verify_staged_source(video, audio)
+        verify_stage_files(stage_files or {})
     exported_ja = subtitles.get("ja_srt")
     if exported_ja is not None:
         cancel_token.raise_if_cancelled()
@@ -2003,10 +2134,6 @@ def process_output_stages(
 
     copies = subtitle_copy_paths(video, subtitles, args)
     if copies:
-        if asr_prepared:
-            source_record = read_json_object(audio_manifest_path(audio))
-            if source_record is None or file_stat_identity(video) != source_record.get("input"):
-                raise RuntimeError(f"Source video changed before copying subtitles: {video}")
         for key, (source, destination) in copies.items():
             if destination != source:
                 cancel_token.raise_if_cancelled()
@@ -2020,6 +2147,9 @@ def process_output_stages(
             )
             log.print(f"{label} next to video: {destination}")
 
+    if asr_prepared:
+        verify_staged_source(video, audio)
+        verify_stage_files(stage_files or {})
     cleanup_policy = effective_cleanup_policy(args)
     if review_count and cleanup_policy != "keep_all":
         log.print("Keeping ASR/audio intermediates for translation review and retry.")
@@ -2040,7 +2170,7 @@ def process_output_stages(
                         path.unlink()
                         removed.append(path)
         except Exception as exc:
-            events.emit("stage_failed", policy=cleanup_policy, error=str(exc), **cleanup_fields)
+            events.emit("stage_failed", policy=cleanup_policy, **_failure_fields(exc), **cleanup_fields)
             raise
         events.emit("stage_completed", policy=cleanup_policy, removed=removed, **cleanup_fields)
 
@@ -2067,10 +2197,7 @@ class QueueEvents(EventWriter):
 
 
 def read_queue_manifest(path: Path) -> tuple[str, list[str], list[Path]]:
-    try:
-        data = read_json_object(path)
-    except UnicodeError as exc:
-        raise SystemExit(f"Invalid UTF-8 queue manifest: {path}") from exc
+    data = read_json_object(path)
     if data is None or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         raise SystemExit(f"Invalid queue manifest: {path}")
     run_id, tasks = data.get("run_id"), data.get("tasks")
@@ -2231,7 +2358,7 @@ def main() -> None:
     parser.add_argument("--translate-flash-attn", action="store_true", help="Enable llama.cpp flash attention")
     parser.add_argument(
         "--vram-profile", type=int, choices=tuple(VRAM_PROFILES),
-        help="Apply a GPU memory profile in GiB, overriding the ASR batch size",
+        help="Set ASR batches and translation offload by GPU capacity in GiB (4 also sets FP16 alignment)",
     )
     parser.add_argument(
         "--glossary",
@@ -2567,6 +2694,11 @@ def main() -> None:
             events.emit("stage_started", **stage_fields)
             log = JobLog(job.job_dir / "pipeline.log")
             try:
+                if staged:
+                    log.print(f"Queue: {job.video.name}, ASR={args.asr}, batch={asr_cfg.batch_size}, "
+                              f"text_batch={getattr(asr_cfg, 'text_batch_size', 0) or asr_cfg.batch_size}, "
+                              f"translator={None if args.japanese_only else args.translator}, "
+                              f"VRAM profile={args.vram_profile}")
                 initial_source = file_stat_identity(job.video) if staged else None
                 manifest = audio_manifest_path(job.audio)
                 resume_audio = (
@@ -2606,8 +2738,9 @@ def main() -> None:
                 log.print(f"=== {datetime.now():%Y-%m-%d %H:%M:%S} CANCELLED extracting {job.video.name} ===")
                 raise
             except BaseException as exc:
-                events.emit("stage_failed", error=str(exc), **stage_fields)
-                events.emit("job_failed", error=str(exc), **job_fields)
+                events.emit("stage_failed", **_failure_fields(exc), **stage_fields)
+                _log_failure(job, "extract", exc)
+                events.emit("job_failed", **_failure_fields(exc), **job_fields)
                 log.print(f"=== {datetime.now():%Y-%m-%d %H:%M:%S} FAILED extracting {job.video.name}: {exc!r} ===")
                 raise
             else:
@@ -2621,6 +2754,7 @@ def main() -> None:
         if asr_session is not None and args.asr == "qwen" and asr_cfg.stepdown:
             print("Qwen step-down enabled: using per-video recognition.", flush=True)
             asr_session = None
+        stage_files: dict[int, dict[Path, dict | None]] = {}
         resumed_asr: set[int] = set()
         asr_models_by_job: dict[int, dict[str, object]] = {}
         shared_asr_models: dict[str, object] = {}
@@ -2633,6 +2767,7 @@ def main() -> None:
             fields = {"video": job.video, "job_index": job.index, "job_total": total}
             try:
                 if args.resume and asr_provenance_matches(manifest, args, job.audio, ja_srt, meta):
+                    stage_files[job.index] = {ja_srt: hashed_output_identity(ja_srt)}
                     stored_asr = read_json_object(manifest) or {}
                     if isinstance(stored_asr.get("models"), dict):
                         asr_models_by_job[job.index] = stored_asr["models"]
@@ -2643,8 +2778,6 @@ def main() -> None:
                             **_stage_fields(job.video, job.index, total, "asr"))
                 models = asr_models_identity(args)
                 if asr_session.vad is None:
-                    if not shared_asr_models:
-                        check_profile_memory(args, "asr", cancel_token)
                     shared_asr_models["whisperseg"] = models["whisperseg"]
                 elif "whisperseg" in shared_asr_models:
                     models["whisperseg"] = shared_asr_models["whisperseg"]
@@ -2653,14 +2786,16 @@ def main() -> None:
                 asr_session.prepare(
                     job.index, build_qwen_command(args, job.audio, ja_srt, meta)[2:],
                     log.print, identity=identity, resume=args.resume,
+                    before_load=lambda phase: check_profile_memory(args, phase, cancel_token, log),
                 )
             except PipelineCancelled:
                 events.emit("stage_cancelled", **_stage_fields(job.video, job.index, total, "asr"))
                 events.emit("job_cancelled", **fields)
                 raise
             except Exception as exc:
-                events.emit("stage_failed", error=str(exc), **_stage_fields(job.video, job.index, total, "asr"))
-                events.emit("job_failed", error=str(exc), **fields)
+                events.emit("stage_failed", **_failure_fields(exc), **_stage_fields(job.video, job.index, total, "asr"))
+                _log_failure(job, "WhisperSeg", exc)
+                events.emit("job_failed", **_failure_fields(exc), **fields)
                 raise
             finally:
                 log.close()
@@ -2674,22 +2809,23 @@ def main() -> None:
                 events.emit("stage_progress", progress=0.25, status_key="anime_loading",
                             **_stage_fields(job.video, job.index, total, "asr"))
                 if asr_session.text_model is None:
-                    if "text" not in shared_asr_models:
-                        check_profile_memory(args, "asr", cancel_token)
                     shared_asr_models["text"] = asr_models_identity(args)["text"]
                 if job.index in asr_models_by_job and "text" in shared_asr_models:
                     asr_models_by_job[job.index]["text"] = shared_asr_models["text"]
                     prepared = asr_session.prepared.get(job.index)
                     if prepared is not None and isinstance(prepared.identity.get("asr"), dict):
                         prepared.identity["asr"]["models"]["text"] = shared_asr_models["text"]
-                asr_session.generate_anime(job.index, log.print)
+                asr_session.generate_anime(
+                    job.index, log.print, before_load=lambda phase: check_profile_memory(args, phase, cancel_token, log),
+                )
             except PipelineCancelled:
                 events.emit("stage_cancelled", **_stage_fields(job.video, job.index, total, "asr"))
                 events.emit("job_cancelled", **fields)
                 raise
             except Exception as exc:
-                events.emit("stage_failed", error=str(exc), **_stage_fields(job.video, job.index, total, "asr"))
-                events.emit("job_failed", error=str(exc), **fields)
+                events.emit("stage_failed", **_failure_fields(exc), **_stage_fields(job.video, job.index, total, "asr"))
+                _log_failure(job, "Anime text generation", exc)
+                events.emit("job_failed", **_failure_fields(exc), **fields)
                 raise
             finally:
                 log.close()
@@ -2708,14 +2844,13 @@ def main() -> None:
                     fields = _stage_fields(job.video, job.index, total, "asr")
                     if job.index in resumed_asr:
                         log.print(f"Resume: skipping transcription, reusing {ja_srt}")
+                        verify_stage_files(stage_files[job.index])
                         events.emit("stage_skipped", reason="resume", **fields)
                         return
                     events.emit("stage_progress", progress=0.70,
                                 status_key="asr_finalising" if args.asr == "anime" else "qwen_running",
                                 **fields)
                     if asr_session.model is None:
-                        if "forced_aligner" not in shared_asr_models:
-                            check_profile_memory(args, "asr", cancel_token)
                         current_models = asr_models_identity(args)
                         if args.asr != "anime":
                             shared_asr_models["text"] = current_models["text"]
@@ -2726,13 +2861,16 @@ def main() -> None:
                             used_models["text"] = shared_asr_models["text"]
                         if "forced_aligner" in shared_asr_models:
                             used_models["forced_aligner"] = shared_asr_models["forced_aligner"]
-                    asr_session.recognise(job.index, log.print)
+                    asr_session.recognise(
+                        job.index, log.print, before_load=lambda phase: check_profile_memory(args, phase, cancel_token, log),
+                    )
                     meta = ja_srt.with_suffix(".srt.meta.json")
                     if used_models is None:
                         write_asr_provenance(asr_manifest_path(ja_srt), args, job.audio, ja_srt, meta)
                     else:
                         write_asr_provenance(asr_manifest_path(ja_srt), args, job.audio, ja_srt, meta, used_models)
                     events.emit("stage_completed", **fields)
+                stage_files[job.index] = {ja_srt: hashed_output_identity(ja_srt)}
             except PipelineCancelled:
                 if asr_session is not None:
                     events.emit("stage_cancelled", **_stage_fields(job.video, job.index, total, "asr"))
@@ -2740,9 +2878,10 @@ def main() -> None:
                 raise
             except Exception as exc:
                 if asr_session is not None:
-                    events.emit("stage_failed", error=str(exc), **_stage_fields(job.video, job.index, total, "asr"))
+                    events.emit("stage_failed", **_failure_fields(exc), **_stage_fields(job.video, job.index, total, "asr"))
+                _log_failure(job, "ASR / alignment", exc)
                 events.emit("job_failed", video=job.video, job_index=job.index,
-                            job_total=total, error=str(exc))
+                            job_total=total, **_failure_fields(exc))
                 raise
             finally:
                 log.close()
@@ -2751,20 +2890,38 @@ def main() -> None:
             StagedTranslation(args.translator) if args.reuse_translation_model and not args.japanese_only else None
         )
         terms_reports: dict[int, Path | None] = {}
+        translation_models: dict[int, dict | None] = {}
+
+        def current_translation_model() -> dict | None:
+            path = translate_backend(translate_config)[1]
+            return model_identity(path) if path.exists() else None
+
+        def translate_staged(job: VideoJob, log: JobLog) -> None:
+            verify_staged_source(job.video, job.audio)
+            verify_stage_files(stage_files[job.index])
+            translation_models[job.index] = current_translation_model()
+            terms_reports[job.index] = process_translation_stage(
+                translate_config, job.video, job.output, job.job_dir, job.job_dir / f"{job.video.stem}.ja.srt",
+                log, events, cancel_token, job.index, total, translation_session,
+            )
+            files = stage_files[job.index]
+            files[job.output] = hashed_output_identity(job.output)
+            review = translation_review_path(job.output)
+            files[review] = hashed_output_identity(review) if review.is_file() else None
+            if terms := terms_reports[job.index]:
+                files[terms] = hashed_output_identity(terms)
 
         def translate(job: VideoJob) -> None:
             log = JobLog(job.job_dir / "pipeline.log")
             try:
-                terms_reports[job.index] = process_translation_stage(
-                    translate_config, job.video, job.output, job.job_dir, job.job_dir / f"{job.video.stem}.ja.srt",
-                    log, events, cancel_token, job.index, total, translation_session,
-                )
+                translate_staged(job, log)
             except PipelineCancelled:
                 events.emit("job_cancelled", video=job.video, job_index=job.index, job_total=total)
                 raise
             except Exception as exc:
+                _log_failure(job, "translation", exc)
                 events.emit("job_failed", video=job.video, job_index=job.index,
-                            job_total=total, error=str(exc))
+                            job_total=total, **_failure_fields(exc))
                 raise
             finally:
                 log.close()
@@ -2773,20 +2930,17 @@ def main() -> None:
             job_fields = {"video": job.video, "job_index": job.index, "job_total": total}
             print(f"\n[{job.index}/{total}]", flush=True)
             try:
-                try:
-                    used_asr_models = asr_models_by_job.get(job.index)
-                    if used_asr_models is None and staged:
-                        stored_asr = read_json_object(asr_manifest_path(job.job_dir / f"{job.video.stem}.ja.srt")) or {}
-                        if isinstance(stored_asr.get("models"), dict):
-                            used_asr_models = stored_asr["models"]
-                    recorded_key = (
-                        finished_job_key(translate_config, job, asr_models=used_asr_models)
-                        if staged or args.japanese_only
-                        else None
-                    )
-                except OSError:
-                    recorded_key = None
-                if translation_session is None:
+                if staged and not args.japanese_only and translation_session is None:
+                    log = JobLog(job.job_dir / "pipeline.log")
+                    try:
+                        translate_staged(job, log)
+                    finally:
+                        log.close()
+                recorded_key = (
+                    finished_job_key(translate_config, job, asr_models=asr_models_by_job.get(job.index))
+                    if staged or args.japanese_only else None
+                )
+                if not staged:
                     terms_report = process_video(
                         translate_config,
                         job.video,
@@ -2802,23 +2956,36 @@ def main() -> None:
                 else:
                     log = JobLog(job.job_dir / "pipeline.log")
                     try:
+                        if args.japanese_only:
+                            events.emit("stage_skipped", reason="disabled",
+                                        **_stage_fields(job.video, job.index, total, "translate"))
+                        elif recorded_key["models"][0] != translation_models[job.index]:
+                            raise TranslationSessionError("Translation model changed before final output")
                         process_output_stages(
                             args, job.video, job.output, job.job_dir, job.audio,
                             job.job_dir / f"{job.video.stem}.ja.srt", log,
-                            events, cancel_token, job.index, total, True,
+                            events, cancel_token, job.index, total, True, stage_files[job.index],
                         )
                     finally:
                         log.close()
-                    terms_report = terms_reports[job.index]
+                    terms_report = terms_reports.get(job.index)
                 outputs = subtitle_output_paths(job.output, args)
-                review = {} if args.japanese_only else read_json_object(translation_review_path(job.output)) or {}
-                review_count = int(review.get("review_count", 0))
+                review_count = 0 if args.japanese_only else require_translation_review(job.output)["review_count"]
                 if review_count:
                     outputs["review"] = translation_review_path(job.output)
                 if terms_report is not None:
                     outputs["terms"] = terms_report
                 if recorded_key is not None:
+                    if staged:
+                        if recorded_key["source"] != file_stat_identity(job.video):
+                            raise RuntimeError(f"Source video changed before recording results: {job.video}")
+                        if not args.japanese_only and recorded_key["models"][0] != current_translation_model():
+                            raise TranslationSessionError("Translation model changed before recording results")
                     receipts = {name: hashed_output_identity(path) for name, path in outputs.items()}
+                    if staged and not args.japanese_only:
+                        receipts["review"] = hashed_output_identity(translation_review_path(job.output))
+                    if staged and not args.japanese_only and receipts["srt"] != stage_files[job.index][job.output]:
+                        raise RuntimeError(f"Translation changed before recording results: {job.output}")
                     quality_path = quality_report_path(job.job_dir, job.video.stem, target)
                     if args.quality_report and not args.skip_quality_report:
                         receipts["quality"] = hashed_output_identity(quality_path)
@@ -2836,7 +3003,8 @@ def main() -> None:
                 events.emit("job_cancelled", **job_fields)
                 raise
             except Exception as exc:
-                events.emit("job_failed", error=str(exc), **job_fields)
+                _log_failure(job, "output", exc)
+                events.emit("job_failed", **_failure_fields(exc), **job_fields)
                 raise
 
         pending_jobs = []
@@ -2851,19 +3019,19 @@ def main() -> None:
                         count = record["review_count"]
                         subtitles = subtitle_output_paths(job.output, args)
                         expected = {name: str(path) for name, path in subtitles.items()}
-                        if count:
-                            expected["review"] = str(translation_review_path(job.output))
                         if "terms" in outputs:
                             terms_base = (job.job_dir / f"{job.video.stem}.zh-s.srt"
                                           if args.target_language == "zh-Hant" else job.output)
                             expected["terms"] = str(terms_base.with_suffix(".terms.txt"))
                         required = dict(expected)
+                        if not args.japanese_only:
+                            required["review"] = str(translation_review_path(job.output))
                         if args.quality_report and not args.skip_quality_report:
                             required["quality"] = str(quality_report_path(job.job_dir, job.video.stem, target))
                         for name, (_, copied) in subtitle_copy_paths(job.video, subtitles, args).items():
                             required[name] = str(copied)
                         matched = (
-                            type(count) is int and count >= 0 and (not args.japanese_only or count == 0) and outputs == expected
+                            type(count) is int and count == 0 and outputs == expected
                             and receipts.keys() == required.keys()
                             and all(
                                 Path(receipts[name]["path"]) == Path(path)
@@ -2892,7 +3060,7 @@ def main() -> None:
                     release_asr=asr_session.close if asr_session is not None else None,
                     translate=translate if translation_session is not None else None,
                     release_translator=translation_session.close if translation_session is not None else None,
-                    can_continue=lambda exc: not isinstance(exc, (AsrSessionError, TranslationSessionError))
+                    can_continue=lambda exc: not isinstance(exc, (AsrSessionError, TranslationSessionError, UnsupportedGpuError))
                     and not is_gpu_memory_error(exc)
                     and (not isinstance(exc, OSError) or (exc.errno not in (errno.ENOSPC, errno.EROFS)
                          and getattr(exc, "winerror", None) not in (39, 112))),
@@ -2906,8 +3074,7 @@ def main() -> None:
             print("Pipeline cancelled.", flush=True)
             raise SystemExit(130)
         except BaseException as exc:
-            events.emit("batch_failed", job_total=total, error=str(exc),
-                        error_key="gpu_memory" if isinstance(exc, Exception) and is_gpu_memory_error(exc) else None)
+            events.emit("batch_failed", job_total=total, **_failure_fields(exc))
             raise
 
         failed = [(job.video, str(exc)) for job, exc in failures]

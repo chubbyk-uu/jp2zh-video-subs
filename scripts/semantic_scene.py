@@ -214,7 +214,7 @@ def detect_scenes(
     connectivity = None
     if len(xs) * (len(xs) - 1) * 4 > 256 * 1024**2:
         from scipy.sparse import diags
-        connectivity = diags([1, 1], [-1, 1], shape=(len(xs), len(xs)), format="csr")
+        connectivity = diags([1.0, 1.0], [-1, 1], shape=(len(xs), len(xs)), format="csr")
     labels = AgglomerativeClustering(
         n_clusters=None, distance_threshold=clustering_threshold, linkage="ward", connectivity=connectivity
     ).fit_predict(xs)

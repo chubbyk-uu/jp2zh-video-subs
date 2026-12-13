@@ -30,6 +30,8 @@ min_display_seconds = 1.5
 
 TOML 必须是扁平结构；`[asr]`、`[translation]` 这类 section 会被拒绝。`input`/`output` 属于每次运行的 IO 参数，不会出现在 `--print-config` 的输出里，输入路径始终在命令行传入。命令行传入的普通取值参数会覆盖 TOML。`quality_report = true`、`resume = true` 这类单向开关一旦在 TOML 里设为 `true`，同一条命令无法用 `--no-*` 关掉；需要修改 TOML，或为不同模式准备不同配置文件。
 
+如需固定显存档位，可以在 TOML 中单独设置 `vram_profile = 4`。可选值为 `4`、`6`、`8`、`10`、`12`。低于 12 的档位请使用 `asr = "anime"`，翻译时使用 `translator = "galtransl"`。档位优先于手动批大小，4 GiB 档还固定使用 FP16 对齐。省略此项即可手动配置。[显存档位说明](CLI.md#显存档位)
+
 ## 默认行为
 
 一键流程默认使用：

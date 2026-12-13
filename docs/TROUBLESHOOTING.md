@@ -22,9 +22,13 @@ Sakura 模型只在 `--translator sakura` 时需要；Sugoi 模型只在英文�
 
 ### 翻译速度很慢
 
-通常是 `llama-cpp-python` 没有启用 CUDA，或者 GPU 显存不足导致部分层在 CPU 上运行。先按 [CUDA 检查](#cuda-检查) 中的步骤确认。显式选用 6 GiB 档位时，部分翻译层由 CPU 分担，耗时可能增加。
+通常是 `llama-cpp-python` 没有启用 CUDA，或者 GPU 显存不足导致部分层在 CPU 上运行。先按 [CUDA 检查](#cuda-检查) 中的步骤确认。选用 6 GiB 或 4 GiB 档时，部分翻译层由 CPU 分担。4 GiB 档只把 6 层放到 GPU，翻译速度更依赖 CPU。
 
-如果是 Qwen ASR 阶段 CUDA 显存不足，降低 `--qwen-batch-size`（默认 `24`）。
+### 听写显示 100% 后失败
+
+Anime 生成文字后还需对齐时间轴。打开工作目录下的 `<视频名>/pipeline.log`，从末尾向上找具体异常。单独的 `exit status 1` 不能确定原因。使用显存档位时，查找 `profile=`、`free=` 和 `required=`。若看到 `sm_` 架构不支持的提示，调低显存档位无法解决。
+
+确认显存不足后，先关闭其他占用显存的程序，再点“继续未完成任务”。Qwen 仅支持 12 GiB 及以上档位。如需手动降低 Qwen 批量，请在 CLI 中省略 `--vram-profile`，并设置 `--qwen-batch-size`（默认 `24`）。
 
 ### `ffmpeg` 找不到
 

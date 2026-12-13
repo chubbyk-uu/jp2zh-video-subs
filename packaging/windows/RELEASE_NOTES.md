@@ -1,12 +1,13 @@
-# jp2zh-video-subs v0.1.4
+# jp2zh-video-subs v0.1.5
 
 ## 本版更新
 
-- Windows GUI 增加“按阶段处理整队列”。同一阶段复用语音切分、听写、对齐和翻译模型。抽取音频默认 1 路，可选 2 路。“逐个视频完成”仍为默认模式。
-- 增加 12 GiB 及以上、10 GiB、8 GiB、6 GiB 四档显存设置。低三档支持 Anime 听写和 GalTransl 翻译。程序会检查显卡容量与可用显存，显存不足暂停后可继续任务并复用有效阶段。
-- 支持“仅日文 SRT”，只执行听写和定时。翻译时也可勾选“同时保存日文 SRT”。界面会显示成品文件及其复制位置。
-- 改进 Qwen 对齐和断句、队列取消和重启恢复、成品校验及同名任务的处理。
-- 新增 GitHub 上可直接查看的中英文 Windows 手册。
+- 标准 Windows 绿色版新增 **4 GiB 显存档位（试用）**，支持 Anime 仅日文听写，或搭配 GalTransl 7B 生成中文和双语字幕。听写批量为 4，对齐使用 FP16，翻译仅将 6 层放在 GPU，其余由 CPU 分担。
+- 程序在模型加载和切换前检查显存，区分架构不支持与可用显存不足。按阶段处理失败时可在工作目录的 `pipeline.log` 中查看详细异常。
+- 修复部分重复数字和短句被误删的问题，限制跨场景合并后的语音片段长度。质检会忽略仅由句末逗号和句号引起的重复提示。
+- 加强续跑校验，避免复用已被替换的音频、字幕或损坏的复核报告。旧任务升级后首次续跑可能重新听写。已有模型可继续使用。
+
+4 GiB 档要求 sm_75 或更高架构，开始时至少需要 3 GiB 可用显存。翻译速度受 CPU 性能影响。已在 16 GiB 显卡上用此档完成两部长片测试，尚未在 4 GiB 实卡上验证。
 
 ## Windows 下载与升级
 
@@ -14,11 +15,12 @@
 
 ## What's new
 
-- Process an entire queue by stage to reuse ASR and translation models. Audio extraction offers one or two workers. Finishing one video at a time remains the default.
-- Choose a 12+ GiB, 10 GiB, 8 GiB, or 6 GiB GPU memory profile. The three lower profiles support Anime ASR and GalTransl. The app checks GPU capacity and available memory, and can resume verified work after GPU memory interruptions.
-- Export Japanese SRT alone without loading a translator, or save it alongside translated output. The GUI shows which files will be written and copied.
-- Improved Qwen timing, queue cancellation and restart recovery, final-file validation, and handling of conflicting output names.
-- Read the Windows setup, usage, and troubleshooting guides directly on GitHub.
+- The standard Windows build adds an **experimental 4 GiB profile** for Anime transcription with optional GalTransl 7B Chinese translation and bilingual subtitles. It uses batches of four, FP16 alignment and six GPU translation layers. The CPU handles the remaining layers.
+- Memory checks run before loading and switching models. The app distinguishes unsupported GPUs from low free memory. Check the work folder’s `pipeline.log` for staged queue errors.
+- Improved handling of repeated digits, short replies and speech spanning scene boundaries. Quality checks ignore duplicate warnings caused solely by trailing commas and full stops.
+- Resume checks detect changed audio, subtitles and invalid review reports. Older jobs may need a fresh transcription on first resume. Existing models can be reused.
+
+The 4 GiB profile requires sm_75 or newer and at least 3 GiB free at startup. Translation speed depends on CPU performance. Two long videos completed on a 16 GiB GPU using this profile. Verification on a physical 4 GiB card is still pending.
 
 ## Windows download and upgrade
 

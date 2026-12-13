@@ -66,6 +66,19 @@ def test_adjacent_duplicate_candidates_ignores_when_ja_also_duplicates():
     assert adjacent_duplicate_candidates(ja, zh) == []
 
 
+def test_adjacent_duplicate_check_ignores_trailing_stops_but_keeps_questions():
+    ja = [Entry("1", 0, 1, "ん、"), Entry("2", 1, 2, "ん。"), Entry("3", 2, 3, "ん？")]
+    zh = [Entry(e.index, e.start, e.end, "嗯。") for e in ja]
+    assert adjacent_duplicate_candidates(ja, zh) == ["2->3: zh duplicate while ja differs"]
+
+
+def test_duplicate_check_excludes_ambiguous_ids_on_both_sides():
+    ja = [Entry("1", 0, 1, "A"), Entry("2", 1, 2, "B")]
+    zh = [Entry("1", 0, 1, "译"), Entry("2", 1, 2, "译")]
+    assert adjacent_duplicate_candidates([*ja, ja[1]], zh) == []
+    assert adjacent_duplicate_candidates(ja, [*zh, zh[1]]) == []
+
+
 def test_possible_japanese_text_left_flags_kana_and_non_simplified_cjk():
     entries = [
         Entry("1", 0, 1, "这里是简体中文，双方状态很好，争取写清楚，保持安静，回到旧地方"),

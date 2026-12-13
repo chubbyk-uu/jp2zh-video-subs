@@ -55,7 +55,7 @@ def is_ellipsis_only(text: str) -> bool:
 
 def _remove_repetition(text: str) -> str:
     """折叠连续重复 3+ 次的 2-20 字短语（非贪婪取最短重复单元），塌回一次。"""
-    return re.sub(r"(.{2,20}?)\1{2,}", r"\1", text)
+    return re.sub(r"([^\d\n]{2,20}?)\1{2,}", r"\1", text)
 
 
 def _fold_ellipsis_runs(text: str) -> str:

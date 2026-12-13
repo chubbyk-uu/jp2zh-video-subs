@@ -144,11 +144,14 @@ Windows 原生运行时直接使用 `E:\videos\sample.mp4` 等盘符路径；仅
 
 ## 显存档位
 
-`--vram-profile 12|10|8|6` 让档位设置接管 ASR 批大小及对应翻译显存设置。如需手动调整 `--anime-batch-size` 或 `--qwen-batch-size`，省略档位参数。10、8、6 GiB 档用于 Anime + GalTransl 或仅用 Anime 生成日文 SRT。[各档位及最低可用显存](WINDOWS.md#显存档位与批量处理)
+`--vram-profile 12|10|8|6|4` 接管 ASR 批大小及翻译显存设置。低于 12 GiB 的档位支持 Anime + GalTransl 7B 或仅用 Anime 生成日文 SRT。4 GiB 档还会覆盖 `--anime-dtype`，以 FP16 对齐，听写批量为 4，翻译使用 6 个 GPU 层和 `n_ubatch=128`。如需手动调整 ASR 批大小或精度，请省略档位参数。[各档位及最低可用显存](WINDOWS.md#显存档位与批量处理)
 
 ```bash
-python scripts/video_to_zh_srt.py "path/to/input.mp4" --japanese-only --vram-profile 6
+python scripts/video_to_zh_srt.py "path/to/input.mp4" --vram-profile 4 --resume
+python scripts/video_to_zh_srt.py "path/to/input.mp4" --japanese-only --vram-profile 4
 ```
+
+使用显存档位时，程序会在加载模型前检查可用显存。多卡机器上，`--anime-device cuda:1` 或 `--qwen-device cuda:1` 指定听写和对齐使用的设备。WhisperSeg 与翻译仍使用默认 GPU。可在工作目录的 `pipeline.log` 查看对应阶段的设备、可用显存和最低要求。
 
 ## 续跑、报告和清理
 
@@ -160,6 +163,7 @@ python scripts/video_to_zh_srt.py "path/to/input.mp4" --cleanup-policy final_onl
 - `--resume` 校验源视频、阶段输入、模型、配置和产物摘要，再复用有效阶段。改变翻译设置时可保留有效听写结果。缺少对应清单时会重新计算。`--reuse-existing-audio` 则是显式使用已有 WAV 的选项。
 - `--quality-report` 生成结构和覆盖率报告，默认优先使用已有 ASR 语音区间。可用 `--quality-vad-backend` 指定 `metadata`、`whisperseg` 或 `auto`。报告用于定位风险。
 - `--cleanup-policy` 可选 `keep_all`（默认）、`delete_audio` 和 `final_only`。最后一项会清理已知的中间音频和听写文件，保留成品、质检和日志。失败、取消或需复核时保留相关中间产物。
-- 空译文、假名残留或重复等风险会触发重试。仍需复核时，详情在 `.review.json`，不能恢复的条目可见 `【翻译待复核】` 或 `[Translation needs review]`。已标记需复核的译文不会进入干净的续跑缓存。
+- 请保留译文旁的 `.review.json`，即使待复核数为零。报告丢失或损坏时，按阶段续跑会尝试从已校验的翻译快照恢复，缺少有效快照时重新翻译。
+- 空译文、假名残留或重复等风险会触发重试。仍需复核时，详情在 `.review.json`，不能恢复的条目可见 `【翻译待复核】` 或 `[Translation needs review]`。重新处理含待复核译文的视频时，即使使用 `--resume` 也会重试翻译。
 
 [单步工具](development/STAGE_TOOLS.md) · [常见故障](TROUBLESHOOTING.md)

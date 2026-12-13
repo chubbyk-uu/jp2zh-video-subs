@@ -46,8 +46,13 @@ Double-click a completed job or use its context menu to open available review or
 | 10 GiB | Anime + GalTransl. ASR batch size 24 and full GPU translation |
 | 8 GiB | Anime + GalTransl. ASR batch size 24 with smaller translation buffers and full GPU translation |
 | 6 GiB | Anime + GalTransl. ASR batch size 8. GalTransl puts 18 layers on the GPU and uses the CPU for the rest |
+| 4 GiB (experimental) | Anime + GalTransl. ASR batch size 4 and FP16 alignment. Only 6 translation layers run on the GPU. The CPU handles the rest, which slows translation |
 
-The 10, 8, and 6 GiB profiles also support Japanese-only Anime transcription. GalTransl needs at least 7 GiB free before translation in the 10 and 8 GiB profiles, or 5 GiB free in the 6 GiB profile. Japanese-only Anime transcription needs at least 4 GiB free. The desktop and other apps consume GPU memory. The app disables profiles above the detected capacity and rechecks free memory on start. Follow the red message to change the profile or models if your selection is incompatible.
+**The experimental 4 GiB profile is available in v0.1.5.** The standard portable build requires an NVIDIA GPU with compute capability 7.5 (sm_75) or higher. Keep at least 3 GiB free when starting a job and loading the first recognition model. A staged queue needs 2.5 GiB free when switching to the text or alignment model on the same GPU. Translation also needs 2.5 GiB free. Close GPU-intensive apps if the check fails.
+
+On Windows, an RTX 5080 (16 GiB) processed two roughly two-hour videos by stage with the 4 GiB profile, bilingual subtitles, speaker colouring and quality reports. Sampled dedicated memory for the whole GPU rose from about 1.05 GiB to a peak of 3.34 GiB. Usage varies with the input, drivers and other apps. Testing on a physical 4 GiB card is still pending.
+
+All profiles support Japanese-only Anime transcription. The other profiles require 4 GiB free for Anime. GalTransl requires 5 GiB free on the 6 GiB profile and 7 GiB free on profiles of 8 GiB or higher. The app disables profiles above the detected capacity and rechecks free memory on start. Follow the red message to change the profile or models if your selection is incompatible.
 
 - **Finish each video** is the default. Each video's subtitles become available when that job finishes.
 - **Process queue by stage** extracts the audio for all runnable jobs, then transcribes, translates, and produces the final files. It reuses models within each stage, so the first result may arrive later. Audio extraction defaults to one worker, with a two-worker option. One worker is recommended for mechanical drives. [Windows measurements and recovery details](development/STAGED_QUEUE_PLAN.md)
@@ -65,3 +70,5 @@ The 10, 8, and 6 GiB profiles also support Japanese-only Anime transcription. Ga
 | The player does not show subtitles | Check for a subtitle beside the video or load it manually. Select the ASS for bilingual subtitles |
 
 The app checks inputs, settings, models, and files before reusing a stage. Changing relevant settings can invalidate that stage. An interruption halfway through translation usually requires starting that video's translation again. [More troubleshooting (Chinese)](TROUBLESHOOTING.md)
+
+The updated recognition rules in v0.1.5 may require transcribing an older job again on its first resume. A staged job can stop if its source, extracted WAV, model or subtitles change during processing. Check the files before retrying. Reprocessing a video flagged for review retries translation. For failure details, check `pipeline.log` in the video’s subfolder under the work directory. Check for private paths and dialogue before sharing logs.

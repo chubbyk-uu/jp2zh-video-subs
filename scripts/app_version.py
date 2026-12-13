@@ -1,7 +1,7 @@
 """Application version shown by the GUI and exposed through Qt."""
 
-APP_VERSION = "0.1.4"
-APP_BUILD = "2026.12.11-release"
+APP_VERSION = "0.1.5"
+APP_BUILD = "2026.12.13-release"
 
 
 def display_version() -> str:

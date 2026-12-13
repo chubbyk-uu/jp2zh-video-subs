@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -81,7 +82,7 @@ def test_main_window_has_model_and_cleanup_choices(tmp_path):
         assert window.minimumSize().toTuple() == (1280, 720)
         assert window.size().toTuple() == (1280, 720)
         assert window.vram_combo.currentData() == 12
-        assert [window.vram_combo.itemData(i) for i in range(4)] == [12, 10, 8, 6]
+        assert [window.vram_combo.itemData(i) for i in range(window.vram_combo.count())] == [12, 10, 8, 6, 4]
         assert not window.advanced_dialog.isVisible()
         assert window.colour_buttons["zh"].text().startswith("#")
         assert window.bilingual_check.isChecked()
@@ -392,7 +393,8 @@ def test_device_refresh_keeps_focus_off_output_path(tmp_path):
         window.close()
 
 
-def test_device_status_does_not_report_cpu_when_whisperseg_model_is_missing():
+def test_device_status_does_not_report_cpu_when_whisperseg_model_is_missing(tmp_path):
+    window_module.LanguageManager(application(), window_settings(tmp_path)).start()
     text, colour = format_device_status(
         {
             "torch_cuda": True,
@@ -408,7 +410,8 @@ def test_device_status_does_not_report_cpu_when_whisperseg_model_is_missing():
     assert colour == "#a56500"
 
 
-def test_device_status_still_reports_cpu_after_a_real_cpu_probe():
+def test_device_status_still_reports_cpu_after_a_real_cpu_probe(tmp_path):
+    window_module.LanguageManager(application(), window_settings(tmp_path)).start()
     text, _colour = format_device_status(
         {
             "torch_cuda": True,
@@ -597,12 +600,15 @@ def test_missing_model_files_blocks_start_and_shows_paths(tmp_path, monkeypatch)
         window.close()
 
 
-@pytest.mark.parametrize("total,free,starts", [(8, 7, False), (12, 6, False), (12, 9, True)])
-def test_start_checks_fresh_gpu_capacity_and_free_memory(tmp_path, monkeypatch, total, free, starts):
+@pytest.mark.parametrize("profile,total,free,starts", [
+    (12, 8, 7, False), (12, 12, 6, False), (12, 12, 9, True),
+    (4, 4, 3, True), (4, 4, 2, False), (4, 3, 3, False),
+])
+def test_start_checks_fresh_gpu_capacity_and_free_memory(tmp_path, monkeypatch, profile, total, free, starts):
     application()
     settings = window_settings(tmp_path)
     settings.setValue("probe_device_on_startup", False)
-    settings.setValue("vram_profile", 12)
+    settings.setValue("vram_profile", profile)
     window = MainWindow(settings=settings)
     video = tmp_path / "dialogue.mp4"
     video.touch()
@@ -624,12 +630,40 @@ def test_start_checks_fresh_gpu_capacity_and_free_memory(tmp_path, monkeypatch, 
         window._start(check_memory=True)
         assert bool(launched) is starts
         assert bool(warnings) is not starts
-        assert window.vram_combo.currentData() == 12
+        assert window.vram_combo.currentData() == profile
+        if profile == 4 and free == 2:
+            assert "3072 MiB" in warnings[0] and "降低档位" not in warnings[0]
+        if total == 3:
+            assert "4 GiB" in warnings[0]
     finally:
         window.close()
 
 
-def test_profile_disables_incompatible_choices_without_switching_selections(tmp_path):
+def test_auto_select_four_gib_and_block_unsupported_gpu(tmp_path, monkeypatch):
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    window = MainWindow(settings=settings)
+    data = {"torch_cuda": True, "gpu_total_bytes": 4000 * 1024**2, "gpu_free_bytes": 3072 * 1024**2}
+    monkeypatch.setattr(window._device_probe, "readAllStandardOutput", lambda: json.dumps(data).encode())
+    try:
+        window._device_probe_finished(0, QProcess.ExitStatus.NormalExit)
+        assert window.vram_combo.currentData() == 4 and window.vram_combo.currentText() == "4 GiB"
+        assert "CPU + GPU" in window.vram_note.text() and window.start_button.isEnabled()
+        assert not window.vram_combo.model().item(window.vram_combo.findData(6)).isEnabled()
+        window._set_combo_value(window.target_language_combo, "ja")
+        assert "CPU + GPU" not in window.vram_note.text()
+        window._memory_probe_only = True
+        data.update(torch_cuda=False, unsupported_sm=61, minimum_sm=75, gpu_free_bytes=None)
+        window._device_probe_finished(0, QProcess.ExitStatus.NormalExit)
+        assert not window.start_button.isEnabled()
+        assert "sm_61" in window.vram_note.text() and "sm_75" in window.vram_note.text()
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("profile", [8, 4])
+def test_profile_disables_incompatible_choices_without_switching_selections(tmp_path, profile):
     application()
     settings = window_settings(tmp_path)
     settings.setValue("probe_device_on_startup", False)
@@ -638,7 +672,7 @@ def test_profile_disables_incompatible_choices_without_switching_selections(tmp_
         set_value = window._set_combo_value
         set_value(window.asr_combo, "qwen")
         set_value(window.translator_combo, "sakura")
-        set_value(window.vram_combo, 8)
+        set_value(window.vram_combo, profile)
         assert window.asr_combo.currentData() == "qwen"
         assert window.translator_combo.currentData() == "sakura"
         for combo, item in ((window.asr_combo, "qwen"), (window.translator_combo, "sakura"),
@@ -654,7 +688,7 @@ def test_profile_disables_incompatible_choices_without_switching_selections(tmp_
         assert window.translator_combo.currentData() == "sakura" and not window.start_button.isEnabled()
         set_value(window.translator_combo, "galtransl")
         window._last_device_data = {
-            "torch_cuda": True, "gpu_total_bytes": 8 * 1024**3, "gpu_free_bytes": 5 * 1024**3,
+            "torch_cuda": True, "gpu_total_bytes": 8 * 1024**3, "gpu_free_bytes": 2 * 1024**3,
         }
         window._update_vram_note()
         assert window.start_button.isEnabled()

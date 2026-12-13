@@ -10,6 +10,7 @@ import pytest
 from atomic_io import atomic_text_writer
 from pipeline_configs import DEFAULT_WHISPERSEG_MODEL
 from pipeline_runtime import CancellationToken, EventWriter, GpuMemoryError, PipelineCancelled
+from translation_common import write_translation_review
 from video_to_zh_srt import (
     JobLog,
     VideoJob,
@@ -453,6 +454,7 @@ def test_process_video_stages_emits_skips_for_resumed_and_disabled_stages(tmp_pa
     ja_meta = ja_srt.with_suffix(".srt.meta.json")
     ja_meta.write_text("{}", encoding="utf-8")
     write_asr_provenance(asr_manifest_path(ja_srt), args, audio, ja_srt, ja_meta)
+    write_translation_review(output, [])
     write_translation_provenance(
         job_dir / "sample.zh-Hans.translation.json", args, ja_srt, output
     )
@@ -688,6 +690,7 @@ def test_pipeline_associates_only_current_or_verified_resumed_terms_report(tmp_p
         if command[0] == "translate":
             calls.append("translate")
             translated.write_text(SRT_TWO_CUES, encoding="utf-8")
+            write_translation_review(translated, [])
             if not args.no_glossary:
                 report_path = Path(command[command.index("--terms-report") + 1])
                 report_path.write_text("New report", encoding="utf-8")
@@ -1328,7 +1331,8 @@ def test_build_translate_command_forwards_glossary_and_no_glossary(tmp_path):
 
 @pytest.mark.parametrize("profile,batch,extra", [(12, 24, []), (10, 24, []),
                                                   (8, 24, ["--n-ubatch", "128"]),
-                                                  (6, 8, ["--n-gpu-layers", "18"])])
+                                                  (6, 8, ["--n-gpu-layers", "18"]),
+                                                  (4, 4, ["--n-ubatch", "128", "--n-gpu-layers", "6"])])
 def test_vram_profile_configures_both_inference_stages(tmp_path, profile, batch, extra):
     from argparse import Namespace
     from video_to_zh_srt import asr_config_for_command, build_translate_command, translation_provenance
@@ -1338,24 +1342,52 @@ def test_vram_profile_configures_both_inference_stages(tmp_path, profile, batch,
                      translate_batch_size=8, lead_out_seconds=0.5, min_display_seconds=1.5)
     config = asr_config_for_command(args)
     assert (config.batch_size, config.text_batch_size) == (batch, 0)
+    assert config.dtype == ("float16" if profile == 4 else "bfloat16")
     command = build_translate_command(args, tmp_path / "in.srt", tmp_path / "out.srt")
     actual = [part for flag in ("--n-ubatch", "--n-gpu-layers")
               if flag in command for part in command[command.index(flag):command.index(flag) + 2]]
     assert actual == extra
     provenance = translation_provenance(args)
     assert provenance["context_size"] == 6 and provenance["translate_batch_size"] == 8
-    if extra:
-        assert provenance["translation_" + extra[0].removeprefix("--n-").replace("-", "_")] == int(extra[1])
+    for flag, value in zip(extra[::2], extra[1::2]):
+        assert provenance["translation_" + flag.removeprefix("--n-").replace("-", "_")] == int(value)
 
 
-@pytest.mark.parametrize("total, free, stage, error", [
-    (6000, 5119, "translate", "5119 MiB free, 5120 MiB required"),
-    (6000, 5120, "translate", None),
-    (6000, 4096, "asr", None),
-    (4000, 3900, "asr", "GPU capacity is 4000 MiB"),
-    (6000, 7000, "asr", "Could not verify available CUDA memory"),
+def test_four_gib_resume_tracks_effective_settings(tmp_path):
+    from argparse import Namespace
+    import video_to_zh_srt as pipeline
+
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    job = VideoJob(1, video, tmp_path / "clip.zh-s.srt", tmp_path, tmp_path / "clip.wav")
+    args = Namespace(asr="anime", translator="galtransl", target_language="zh-Hans",
+                     vram_profile=4, anime_dtype=None, bilingual=False, colour_by_speaker=False)
+    key = pipeline.finished_job_key(args, job)
+    args.anime_dtype = "float32"
+    args.anime_batch_size = 99
+    assert pipeline.finished_job_key(args, job) == key
+    cmd = pipeline.build_qwen_command(args, job.audio, tmp_path / "clip.ja.srt")
+    assert cmd[cmd.index("--dtype") + 1] == "float16"
+    args.vram_profile = 6
+    assert pipeline.finished_job_key(args, job) != key
+
+
+@pytest.mark.parametrize("profile, total, free, stage, error", [
+    (6, 6000, 5119, "translate", "5119 MiB free, 5120 MiB required"),
+    (6, 6000, 5120, "translate", None),
+    (6, 6000, 4096, "asr", None),
+    (6, 4000, 3900, "asr", "GPU capacity is 4000 MiB"),
+    (6, 6000, 7000, "asr", "Could not verify available CUDA memory"),
+    (4, 3839, 3300, "asr", "GPU capacity is 3839 MiB"),
+    (4, 3840, 3072, "asr", None),
+    (4, 4096, 3071, "asr", "3071 MiB free, 3072 MiB required"),
+    (4, 4096, 2560, "anime_text", None),
+    (4, 4096, 2559, "anime_aligner", "2559 MiB free, 2560 MiB required"),
+    (6, 6000, 4095, "anime_aligner", "4095 MiB free, 4096 MiB required"),
+    (4, 4096, 2560, "translate", None),
+    (4, 4096, 2559, "translate", "2559 MiB free, 2560 MiB required"),
 ])
-def test_gpu_stage_preflight_uses_current_memory(monkeypatch, total, free, stage, error):
+def test_gpu_stage_preflight_uses_current_memory(monkeypatch, profile, total, free, stage, error):
     from argparse import Namespace
     from video_to_zh_srt import check_profile_memory
 
@@ -1364,12 +1396,42 @@ def test_gpu_stage_preflight_uses_current_memory(monkeypatch, total, free, stage
     monkeypatch.setattr(subprocess, "Popen", lambda _cmd, **kwargs: popen(
         [sys.executable, "-c", f"print('CUDA log'); print({payload!r})"], **kwargs
     ))
-    args = Namespace(vram_profile=6, asr="anime", translator="galtransl")
+    args = Namespace(vram_profile=profile, asr="anime", translator="galtransl")
     if error:
         with pytest.raises(GpuMemoryError, match=error):
             check_profile_memory(args, stage, CancellationToken())
     else:
         check_profile_memory(args, stage, CancellationToken())
+
+
+def test_unsupported_gpu_is_not_a_recoverable_memory_pause(monkeypatch):
+    from argparse import Namespace
+    from video_to_zh_srt import check_profile_memory
+
+    payload = json.dumps({"torch_cuda": False, "unsupported_sm": 61, "minimum_sm": 75})
+    popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda _cmd, **kwargs: popen(
+        [sys.executable, "-c", f"print({payload!r})"], **kwargs
+    ))
+    args = Namespace(vram_profile=4, asr="anime")
+    with pytest.raises(RuntimeError, match="sm_61.*sm_75") as exc:
+        check_profile_memory(args, "asr", CancellationToken())
+    assert not isinstance(exc.value, GpuMemoryError)
+
+
+@pytest.mark.parametrize("phase,expected", [
+    ("asr", [0, 1]), ("whisperseg", [0]), ("asr_model", [1]),
+    ("anime_text", [1]), ("anime_aligner", [1]), ("translate", [0]),
+])
+def test_profile_checks_the_device_used_by_each_phase(monkeypatch, phase, expected):
+    from argparse import Namespace
+    import video_to_zh_srt as pipeline
+
+    args = Namespace(asr="anime", translator="galtransl", vram_profile=4, anime_device="cuda:1")
+    checked = []
+    monkeypatch.setattr(pipeline, "_check_gpu_memory", lambda _profile, _stage, index, *_: checked.append(index))
+    pipeline.check_profile_memory(args, phase, CancellationToken())
+    assert checked == expected
 
 
 def test_validate_runtime_args_rejects_glossary_for_sugoi_and_invalid_opencc(tmp_path):
@@ -1633,6 +1695,7 @@ def test_staged_entry_uses_task_ids_and_revalidates_resume(tmp_path, monkeypatch
                 session.translate(command[2:], CancellationToken(), lambda _: None)
             else:
                 output.write_text(source.read_text(encoding="utf-8").replace("日本語", "日语"), encoding="utf-8")
+            write_translation_review(output, [])
 
     class FakeTranslationSession:
         def __init__(self, backend):
@@ -1833,6 +1896,7 @@ def test_staged_output_reuses_valid_ass_after_copy_failure(tmp_path, monkeypatch
     ja_srt.write_text("1")
     output = tmp_path / "clip.zh-s.srt"
     output.write_text("1")
+    write_translation_review(output, [])
     args = argparse.Namespace(
         bilingual=True, colour_by_speaker=False, quality_report=False,
         no_copy_to_video_dir=False, resume=True, cleanup_policy="keep_all",
@@ -1884,6 +1948,7 @@ def test_exported_japanese_survives_final_only_cleanup(tmp_path, monkeypatch, bi
     source.write_bytes(japanese)
     audio.touch()
     output.write_text(SRT_TWO_CUES, encoding="utf-8")
+    write_translation_review(output, [])
     args = argparse.Namespace(bilingual=bilingual, output_japanese=True, colour_by_speaker=False,
                               quality_report=False, no_copy_to_video_dir=not copy, target_language="zh-Hant",
                               resume=False, cleanup_policy="final_only")
@@ -2069,6 +2134,36 @@ def test_staged_translation_emits_stage_failed_not_completed_when_opencc_fails(t
     emitted = [json.loads(line)["event"] for line in events_path.read_text(encoding="utf-8").splitlines()]
     assert "stage_failed" in emitted
     assert "stage_completed" not in emitted
+
+
+def test_cached_and_silent_jobs_do_not_consume_first_model_memory_check(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import transcribe_ja_srt_qwen as asr
+    from pipeline_runtime import GpuMemoryError
+    from staged_asr import PreparedAudio, StagedAsr
+
+    session = StagedAsr(CancellationToken())
+    cfg = SimpleNamespace(audio=tmp_path / "clip.wav", output=tmp_path / "clip.ja.srt",
+                          device="cuda:0", text_model="")
+    jobs = [asr.ChunkJob(0.0, 1.0, 0.0, float("inf"))]
+    monkeypatch.setattr(session, "checkpoint", lambda *_: [["text"], 0, 0.0, None])
+    monkeypatch.setattr(asr, "load_full_audio", lambda _: ([0], 16000))
+    monkeypatch.setattr(asr, "load_anime_text_model", lambda _: pytest.fail("must check before loading"))
+    checks = []
+
+    def check(phase):
+        checks.append(phase)
+        raise GpuMemoryError("low memory")
+
+    session.prepared[1] = PreparedAudio(cfg, jobs, "whisperseg", {}, True)
+    session.prepared[2] = PreparedAudio(cfg, [], "whisperseg", {}, False)
+    session.prepared[3] = PreparedAudio(cfg, jobs, "whisperseg", {}, False)
+    for index in (1, 2):
+        session.generate_anime(index, lambda _: None, before_load=check)
+    assert not checks
+    with pytest.raises(GpuMemoryError, match="low memory"):
+        session.generate_anime(3, lambda _: None, before_load=check)
+    assert checks == ["asr_model"]
 
 
 def test_staged_asr_checks_whisperseg_cuda_before_segmenting_and_detects_model_change(tmp_path, monkeypatch):
@@ -2400,3 +2495,197 @@ def test_raw_translation_resume_defers_stage_skipped_until_after_wrapping(tmp_pa
     emitted = [json.loads(line)["event"] for line in events_path.read_text(encoding="utf-8").splitlines()]
     assert "stage_failed" in emitted
     assert "stage_skipped" not in emitted
+
+
+@pytest.fixture
+def staged_sample(tmp_path, monkeypatch):
+    import video_to_zh_srt as pipeline
+    from types import SimpleNamespace
+
+    video, model = tmp_path / "sample.mp4", tmp_path / "translator.gguf"
+    video.write_bytes(b"source")
+    model.write_bytes(b"model")
+    manifest = tmp_path / "tasks.json"
+    pipeline.atomic_write_json(manifest, {
+        "schema_version": 1, "run_id": "run",
+        "tasks": [{"task_id": "task", "video": str(video)}],
+    })
+    events = tmp_path / "events.jsonl"
+    work, out = tmp_path / "work", tmp_path / "out"
+    sample = SimpleNamespace(video=video, model=model, work=work / "sample", events=events,
+                             output=out / "sample.zh-s.srt", stages=[], reviews=0, release=lambda: None)
+    monkeypatch.setattr(pipeline, "GALTRANSL_MODEL", model)
+    monkeypatch.setattr(pipeline, "QWEN_ALIGNER_MODEL", tmp_path / "aligner")
+    for name in ("aligner", "anime", "vad"):
+        (tmp_path / name).write_bytes(name.encode())
+    monkeypatch.setattr(pipeline.shutil, "which", lambda name: name if name == "ffmpeg" else None)
+    monkeypatch.setattr(sys, "argv", [
+        "pipeline", "--queue-manifest", str(manifest), "--event-log", str(events),
+        "--work-dir", str(work), "--output-dir", str(out), "--no-bilingual", "--no-copy-to-video-dir",
+        "--anime-text-model", str(tmp_path / "anime"), "--anime-whisperseg-model", str(tmp_path / "vad"),
+        "--reuse-translation-model", "--resume",
+    ])
+
+    def extract(_video, dest, **kwargs):
+        if kwargs["reuse_existing"]:
+            return False
+        sample.stages.append("extract")
+        dest.write_bytes(b"identical audio")
+        return True
+
+    def run_stage(stage, command, *_args, **kwargs):
+        sample.stages.append(stage)
+        if stage == "asr":
+            Path(command[3]).write_text(SRT_TWO_CUES, encoding="utf-8")
+            Path(command[command.index("--meta-output") + 1]).write_text("{}")
+        else:
+            assert stage == "translate"
+            output = Path(command[command.index("--output") + 1])
+            output.write_text(SRT_TWO_CUES.replace("こんにちは", "你好"), encoding="utf-8")
+            write_translation_review(output, [{"id": str(i)} for i in range(sample.reviews)])
+
+    monkeypatch.setattr(pipeline, "extract_audio", extract)
+    monkeypatch.setattr(pipeline, "run_stage_command", run_stage)
+    monkeypatch.setattr(pipeline.StagedTranslation, "close", lambda _: sample.release())
+    return sample
+
+
+def test_staged_audio_replacement_during_asr_never_commits_or_reports_success(staged_sample, monkeypatch):
+    import video_to_zh_srt as pipeline
+
+    run_stage = pipeline.run_stage_command
+    sample = staged_sample
+
+    def replace_audio(stage, *args, **kwargs):
+        run_stage(stage, *args, **kwargs)
+        assert stage == "asr" and not kwargs["emit_completed"]
+        (sample.work / "sample.wav").write_bytes(b"changed audio")
+
+    monkeypatch.setattr(pipeline, "run_stage_command", replace_audio)
+    with pytest.raises(SystemExit):
+        main()
+    assert not (sample.work / "sample.ja.srt.manifest.json").exists()
+    events = [json.loads(line) for line in sample.events.read_text().splitlines()]
+    assert [evt["event"] for evt in events if evt.get("stage") == "asr"] == ["stage_failed"]
+
+
+@pytest.mark.parametrize("changed", ["video", "audio", "model", "output", "japanese", "review"])
+def test_staged_queue_rejects_changes_before_final_output(staged_sample, changed):
+    import video_to_zh_srt as pipeline
+
+    sample = staged_sample
+    sys.argv.extend(["--cleanup-policy", "final_only"])
+    files = {"video": sample.video, "audio": sample.work / "sample.wav", "model": sample.model, "output": sample.output,
+             "japanese": sample.work / "sample.ja.srt", "review": pipeline.translation_review_path(sample.output)}
+    sample.release = lambda: files[changed].write_bytes(b"unexpected replacement")
+    with pytest.raises((SystemExit, pipeline.TranslationSessionError)):
+        pipeline.main()
+    assert not list(sample.work.glob("*.finished.json"))
+    assert (sample.work / "sample.wav").exists()
+    assert "changed" in (sample.work / "pipeline.log").read_text()
+    sample.release = lambda: None
+    sample.stages.clear()
+    pipeline.main()
+    assert "job_started" in sample.events.read_text()
+    assert "unexpected replacement" not in sample.output.read_text()
+    assert list(sample.work.glob("*.finished.json"))
+
+
+def test_staged_resume_retries_flagged_translation(staged_sample):
+    sample = staged_sample
+    sample.reviews = 1
+    main()
+    sample.stages.clear()
+    sample.reviews = 0
+    main()
+    assert sample.stages == ["translate"]
+    sample.stages.clear()
+    main()
+    assert not sample.stages
+
+
+@pytest.mark.parametrize("replacement", [None, b"\xff", b'{"review_count":false,"cues":[]}',
+                                          b'{"review_count":0,"cues":[{}]}'])
+def test_staged_resume_repairs_invalid_review_from_verified_raw(staged_sample, replacement):
+    from video_to_zh_srt import translation_review_path
+
+    main()
+    report = translation_review_path(staged_sample.output)
+    original = report.read_bytes()
+    if replacement is None:
+        report.unlink()
+    else:
+        report.write_bytes(replacement)
+    staged_sample.stages.clear()
+    main()
+    assert not staged_sample.stages
+    assert report.read_bytes() == original
+
+
+def test_missing_fresh_review_does_not_promote_or_clean_staged_translation(staged_sample, monkeypatch):
+    import video_to_zh_srt as pipeline
+
+    sample = staged_sample
+    sys.argv.extend(["--cleanup-policy", "final_only"])
+    sample.output.parent.mkdir()
+    sample.output.write_bytes(b"previous subtitles")
+    original = pipeline.run_stage_command
+
+    def without_review(stage, command, *args, **kwargs):
+        original(stage, command, *args, **kwargs)
+        if stage == "translate":
+            output = Path(command[command.index("--output") + 1])
+            pipeline.translation_review_path(output).unlink()
+
+    monkeypatch.setattr(pipeline, "run_stage_command", without_review)
+    with pytest.raises(SystemExit):
+        main()
+    assert sample.output.read_bytes() == b"previous subtitles"
+    assert not list(sample.work.glob("*.finished.json"))
+    assert (sample.work / "sample.wav").exists()
+    assert "invalid translation review" in (sample.work / "pipeline.log").read_text()
+
+
+def test_reextraction_reuses_identical_audio_but_not_changed_video(staged_sample):
+    sample = staged_sample
+    sys.argv.extend(["--cleanup-policy", "delete_audio"])
+    main()
+    assert not (sample.work / "sample.wav").exists()
+    sample.stages.clear()
+    sys.argv.extend(["--context-size", "4"])
+    main()
+    assert sample.stages == ["extract", "translate"]
+    sample.stages.clear()
+    sample.video.write_bytes(b"another input")
+    main()
+    assert sample.stages[:2] == ["extract", "asr"]
+
+
+@pytest.mark.parametrize("phase", ["asr", "translate"])
+@pytest.mark.parametrize("profile", [4, 6])
+def test_staged_preflight_failure_retains_task_and_traceback(staged_sample, monkeypatch, phase, profile):
+    import video_to_zh_srt as pipeline
+
+    def preflight(_args, stage, *_):
+        if stage == phase:
+            raise GpuMemoryError(f"{stage}: 4800 MiB free, 5120 MiB required")
+
+    sys.argv.extend(["--vram-profile", str(profile)])
+    monkeypatch.setattr(pipeline, "check_profile_memory", preflight)
+    with pytest.raises(GpuMemoryError):
+        main()
+    failures = [event for event in map(json.loads, staged_sample.events.read_text().splitlines())
+                if event["event"].endswith("_failed")]
+    assert [event["event"] for event in failures] == ["stage_failed", "job_failed", "batch_failed"]
+    assert all(event.get("error_key") == "gpu_memory" for event in failures)
+    assert failures[0]["stage"] == phase
+    assert failures[0]["task_id"] == failures[1]["task_id"] == "task"
+    log = (staged_sample.work / "pipeline.log").read_text()
+    assert "Traceback" in log and "GpuMemoryError" in log and "4800 MiB" in log
+    staged_sample.stages.clear()
+    monkeypatch.setattr(pipeline, "check_profile_memory", lambda *_: None)
+    main()
+    assert staged_sample.stages == (["asr", "translate"] if phase == "asr" else ["translate"])
+    staged_sample.stages.clear()
+    main()
+    assert not staged_sample.stages

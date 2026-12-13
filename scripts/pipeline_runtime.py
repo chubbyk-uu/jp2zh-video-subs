@@ -25,6 +25,10 @@ class GpuMemoryError(RuntimeError):
     """A GPU allocation failed and the current queue should stop."""
 
 
+class UnsupportedGpuError(RuntimeError):
+    """This CUDA build cannot run on the selected GPU."""
+
+
 def is_gpu_memory_error(error: Exception | str) -> bool:
     message = str(error).casefold()
     return (

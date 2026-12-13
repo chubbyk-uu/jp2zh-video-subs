@@ -104,3 +104,12 @@ def test_recovery_does_not_mutate_input():
     snapshot = [dict(w) for w in words]
     redistribute_collapsed_words(words, 6.0, speech_regions=[(0.0, 5.0)])
     assert words == snapshot
+
+
+def test_collapsed_alignment_metrics_are_standard_json():
+    import json
+
+    for text in ("待って", "あいうえおかきくけこさし"):
+        result = assess_alignment_quality(_words([(text, 0, 0)]), 6.0)
+        assert result["status"] == "COLLAPSED"
+        assert json.loads(json.dumps(result, allow_nan=False))["aggregate_cps"] is None

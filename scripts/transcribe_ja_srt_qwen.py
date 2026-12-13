@@ -981,6 +981,9 @@ def finalize_qwen_entries(entries: list[SubtitleEntry], args: argparse.Namespace
         if collapsed_n:
             print(f"Collapsed runaway repetition in {collapsed_n} cues", flush=True)
     entries = drop_same_start_piles(entries)
+    # Remember real, timed cues that only fall below the display floor because
+    # the following speaker starts before their extended display time ends.
+    before_trim = {id(e) for e in entries if not e.collapsed and e.end - e.start >= args.min_cue_seconds}
     entries = resolve_overlaps(entries)
     if args.filter_hallucinations and args.near_dup_similarity > 0:
         before = len(entries)
@@ -1012,6 +1015,10 @@ def finalize_qwen_entries(entries: list[SubtitleEntry], args: argparse.Namespace
                 continue
             source = entry.source_frame_id
             if source is None:
+                core = _interjection_core(entry.text)
+                if (id(entry) in before_trim and entry.end - entry.start > COLLAPSED_SPAN_SECONDS
+                        and core not in ISOLATED_INTERJECTION_CORES and any(ch.isalnum() for ch in core)):
+                    filtered.append(entry)
                 continue
             if filtered and filtered[-1].source_frame_id is source:
                 filtered[-1].text += entry.text
@@ -1187,6 +1194,7 @@ def _reconcile_semantic_scene_groups(
     *,
     max_group_duration_s: float,
     chunk_threshold_s: float,
+    hard_max_speech_s: float = 8.0,
 ) -> list:
     """Canonicalize WhisperSeg groups duplicated by adjacent padded scenes.
 
@@ -1270,7 +1278,22 @@ def _reconcile_semantic_scene_groups(
                 left.end = min(left.end, middle)
                 right.start = max(right.start, middle)
 
-        regrouped = group_segments(merged, max_group_duration_s, chunk_threshold_s)
+        # Overlapping scene windows can rejoin a continuous utterance that
+        # WhisperSeg had already split. Bound actual speech, keeping padding
+        # only at the two outer edges and avoiding a very short residual clip.
+        bounded = []
+        for seg in merged:
+            start, end = speech_bounds(seg)
+            count = max(1, math.ceil((end - start - 1e-9) / hard_max_speech_s))
+            left = start
+            for i in range(1, count + 1):
+                right = end if i == count else start + (end - start) * i / count
+                bounded.append(SpeechSegment(
+                    seg.start if i == 1 else left, seg.end if i == count else right,
+                    seg.end_reason if i == count else "hard_max_speech", left, right,
+                ))
+                left = right
+        regrouped = group_segments(bounded, min(max_group_duration_s, hard_max_speech_s), chunk_threshold_s)
         if regrouped:
             earliest = min(source_groups, key=lambda group: _whisperseg_group_bounds(group)[0])
             latest = max(source_groups, key=lambda group: _whisperseg_group_bounds(group)[1])
@@ -1442,6 +1465,8 @@ def build_whisperseg_jobs(audio, samplerate: int, duration: float, args: argpars
             scene_candidates,
             max_group_duration_s=args.whisperseg_max_group,
             chunk_threshold_s=args.whisperseg_chunk_threshold,
+            hard_max_speech_s=max(getattr(args, "whisperseg_max_speech", 5.0),
+                                  getattr(args, "whisperseg_hard_max_speech", 8.0)),
         )
         print(
             f"semantic WhisperSeg reconciliation: candidates={len(scene_candidates)} "
@@ -2093,6 +2118,16 @@ def load_anime_text_model(args: argparse.Namespace):
     return processor, model, gen_dtype
 
 
+def _oom_retry_reporter(args, phase: str):
+    def report(previous_size: int, next_size: int) -> None:
+        message = f"warning: {phase} batch {previous_size} ran out of GPU memory, retrying with {next_size}"
+        if callback := getattr(args, "report_oom_retry", None):
+            callback(message)
+        else:
+            print(message, flush=True)
+    return report
+
+
 def generate_anime_text(args, audio, samplerate, jobs, loaded_model, check_cancelled=None):
     import torch
 
@@ -2130,13 +2165,6 @@ def generate_anime_text(args, audio, samplerate, jobs, loaded_model, check_cance
             for text in processor.batch_decode(ids, skip_special_tokens=True)
         ]
 
-    def report_oom_split(previous_size: int, next_size: int) -> None:
-        print(
-            f"warning: anime text batch {previous_size} ran out of GPU memory; "
-            f"retrying in batches of at most {next_size}",
-            flush=True,
-        )
-
     def report_generation_progress(done: int, generated: list[str]) -> None:
         elapsed = time.time() - t0
         eta = elapsed / done * (len(jobs) - done)
@@ -2153,7 +2181,7 @@ def generate_anime_text(args, audio, samplerate, jobs, loaded_model, check_cance
         generate_text_batch,
         is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
         clear_oom=clear_failed_cuda_batch,
-        on_split=report_oom_split,
+        on_split=_oom_retry_reporter(args, "anime text"),
         on_success=report_generation_progress,
     )
     text_generation_seconds = time.time() - t0
@@ -2263,6 +2291,7 @@ def transcribe_anime(args: argparse.Namespace, *, prepared_jobs=None, prepared_t
         run_resilient_batches(
             idxs, args.batch_size, align_batch,
             is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
+            on_split=_oom_retry_reporter(args, "anime alignment"),
             clear_oom=clear_failed_cuda_batch, on_success=record_alignment, collect_outputs=False,
         )
         del aligner
@@ -2455,6 +2484,7 @@ def transcribe_qwen(args: argparse.Namespace, *, prepared_jobs=None, model_for_f
         results, _ = run_resilient_batches(
             job_list, args.batch_size, infer,
             is_oom_error=lambda exc: isinstance(exc, torch.cuda.OutOfMemoryError),
+            on_split=_oom_retry_reporter(args, "Qwen ASR"),
             clear_oom=clear_failed_cuda_batch, on_success=report_inference_progress,
         )
 

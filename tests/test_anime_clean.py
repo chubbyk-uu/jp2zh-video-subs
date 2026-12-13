@@ -51,3 +51,9 @@ def test_blank_input():
 
 def test_batch():
     assert anime_clean_batch(["…", "おはよう", ""]) == ["", "おはよう。", ""]
+
+
+def test_anime_cleanup_preserves_decimal_repetitions():
+    for text in ("1000000円", "１２３１２３１２３", "123123123", "第1回第1回第1回"):
+        assert anime_clean_text(text) == text + "。"
+    assert anime_clean_text("1000000円だめだめだめ") == "1000000円だめ。"

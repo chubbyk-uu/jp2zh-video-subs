@@ -429,3 +429,16 @@ def test_staged_progress_excludes_upstream_failed_tasks_from_later_stage_denomin
 
     asr_updates = [entry for entry in seen if entry[0] == "asr"]
     assert asr_updates == [("asr", 1, 2), ("asr", 2, 2)]
+
+
+def test_staged_memory_preflight_error_includes_interrupted_task(tmp_path):
+    application()
+    controller = PipelineController()
+    task = video_task(tmp_path / "A.mp4")
+    controller._runtime_dir = tmp_path / "run"
+    controller._batch_tasks = {task.task_id: task}
+    fields = dict(run_id="run", error_key="gpu_memory", error="translate: 4800 MiB free, 5120 MiB required")
+    controller._apply_event(dict(event="job_failed", task_id=task.task_id, **fields))
+    controller._apply_event(dict(event="batch_failed", **fields))
+    assert controller.gpu_memory_failed
+    assert task.task_id in controller.interrupted_task_ids

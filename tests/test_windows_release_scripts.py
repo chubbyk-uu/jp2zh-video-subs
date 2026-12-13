@@ -102,3 +102,11 @@ def test_dev_path_scan_covers_setup_guides_at_the_package_root():
     assert '"$package_root/LICENSE"' in stage
     assert '"$program_stage"/LICENSE' in prepare
     assert '"$program_stage"/*.cmd' in prepare
+
+
+def test_portable_readme_covers_both_screenshots_and_online_documentation():
+    stage = script_text("stage-portable.sh")
+    assert "gui-zh-cn.png gui-en.png" in stage
+    assert '"$package_root/app/docs/images/$image"' in stage
+    assert "README.md README-EN.md" in stage
+    assert "github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/" in stage

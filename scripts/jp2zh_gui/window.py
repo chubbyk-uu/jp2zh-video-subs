@@ -1108,6 +1108,7 @@ class MainWindow(QMainWindow):
             10: "10 GiB",
             8: "8 GiB",
             6: "6 GiB",
+            4: "4 GiB",
         })
         self._update_vram_profile_tooltip()
         self._update_vram_note()
@@ -1545,7 +1546,8 @@ class MainWindow(QMainWindow):
         else:
             self._device_probe_state = "ready"
             if self._memory_probe_only and previous is not None and not previous.get("memory_only"):
-                data = {**previous, **{k: data[k] for k in ("torch_cuda", "gpu_name", "gpu_total_bytes", "gpu_free_bytes")
+                data = {**previous, **{k: data[k] for k in ("torch_cuda", "gpu_name", "gpu_total_bytes",
+                                                            "gpu_free_bytes", "unsupported_sm", "minimum_sm")
                                        if k in data}}
             elif self._memory_probe_only:
                 data["memory_only"] = True
@@ -1613,13 +1615,18 @@ class MainWindow(QMainWindow):
         profile = config.vram_profile
         if profile is None:
             return ""
+        data = self._last_device_data or {}
+        if data.get("unsupported_sm"):
+            return self.tr("GPU sm_{actual} is unsupported. This build requires sm_{minimum} or newer.").format(
+                actual=data["unsupported_sm"], minimum=data["minimum_sm"],
+            )
         if not profile_supports_models(profile, config.asr, config.active_translator):
             return self._vram_model_requirement(config)
-        total = (self._last_device_data or {}).get("gpu_total_bytes")
+        total = data.get("gpu_total_bytes")
         if type(total) is int and not profile_fits_capacity(profile, total):
             if not profile_fits_capacity(min(VRAM_PROFILES), total):
-                return self.tr("This GPU has {total:.1f} GiB. The lowest supported profile needs a 6 GiB card.").format(
-                    total=total / MIB / 1024,
+                return self.tr("This GPU has {total:.1f} GiB. The lowest profile needs a {minimum} GiB card.").format(
+                    total=total / MIB / 1024, minimum=min(VRAM_PROFILES),
                 )
             return self.tr("This GPU has {total:.1f} GiB. Select a supported lower profile.").format(total=total / MIB / 1024)
         return ""
@@ -1635,6 +1642,10 @@ class MainWindow(QMainWindow):
         if type(total) is int and type(free) is int and 0 <= free <= total and data.get("torch_cuda"):
             required = minimum_free_mib(profile, config.asr, config.active_translator)
             if free < required * MIB:
+                if profile == min(VRAM_PROFILES):
+                    return self.tr("Only {free} MiB free. Close GPU apps to free at least {required} MiB.").format(
+                        free=free // MIB, required=required,
+                    )
                 return self.tr("Only {free:.1f} GiB is free. This profile needs {required:.2f} GiB. Close GPU apps or choose a lower profile.").format(
                     free=free / MIB / 1024, required=required / 1024,
                 )
@@ -1658,11 +1669,14 @@ class MainWindow(QMainWindow):
         total, free = data.get("gpu_total_bytes"), data.get("gpu_free_bytes")
         colour = "#c0392b" if compatibility_issue else "#a56500" if issue else "#666"
         self.vram_note.setStyleSheet(f"color: {colour};")
-        self.vram_note.setText(issue or (
+        note = (
             self.tr("{free:.1f} of {total:.1f} GiB free").format(free=free / MIB / 1024, total=total / MIB / 1024)
             if type(total) is int and type(free) is int
             else self.tr("Checked before starting")
-        ))
+        )
+        if config.vram_profile == 4 and not config.japanese_only:
+            note += " · " + self.tr("CPU + GPU translation (slower)")
+        self.vram_note.setText(issue or note)
         self._update_start_actions(compatibility_issue)
 
     def _update_start_actions(self, compatibility_issue: str | None = None) -> None:
@@ -2371,7 +2385,9 @@ class MainWindow(QMainWindow):
             self.current_label.setText(self.tr("Queue paused for GPU memory"))
             QMessageBox.warning(
                 self, self.tr("GPU memory profile"),
-                self.tr("CUDA memory was insufficient or could not be verified. Free GPU memory or lower the profile, then choose Continue unfinished tasks."),
+                self.tr("CUDA memory was insufficient or could not be verified. Free GPU memory, then choose Continue unfinished tasks.")
+                if self.vram_combo.currentData() == min(VRAM_PROFILES)
+                else self.tr("CUDA memory was insufficient or could not be verified. Free GPU memory or lower the profile, then choose Continue unfinished tasks."),
             )
         elif self.open_output_on_finish_action.isChecked():
             self._open_output()

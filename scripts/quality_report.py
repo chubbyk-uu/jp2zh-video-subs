@@ -6,6 +6,7 @@ import math
 import re
 import subprocess
 import wave
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -272,25 +273,35 @@ def speech_intervals_for_report(
     return [], f"{backend}(unsupported)"
 
 
-def adjacent_duplicate_candidates(ja_entries: list[Entry], zh_entries: list[Entry]) -> list[str]:
-    candidates: list[str] = []
+def _confirmed_sources(ja_entries: list[Entry], zh_entries: list[Entry]) -> dict[str, Entry]:
     # Only assess confirmed 1:1 correspondence. IDs alone can be renumbered after
     # deletions, so their source start times must agree too; never positional zip.
-    source_by_id = {item.index: item for item in ja_entries}
-    duplicate_source_ids = {item.index for item in ja_entries if sum(c.index == item.index for c in ja_entries) > 1}
+    source_counts = Counter(item.index for item in ja_entries)
+    target_counts = Counter(item.index for item in zh_entries)
+    sources = {item.index: item for item in ja_entries if source_counts[item.index] == 1}
+    return {
+        item.index: sources[item.index] for item in zh_entries
+        if target_counts[item.index] == 1 and item.index in sources
+        and abs(sources[item.index].start - item.start) <= 0.25
+    }
+
+
+def adjacent_duplicate_candidates(ja_entries: list[Entry], zh_entries: list[Entry]) -> list[str]:
+    return _duplicate_candidates(_confirmed_sources(ja_entries, zh_entries), zh_entries)
+
+
+def _duplicate_candidates(source_by_id: dict[str, Entry], zh_entries: list[Entry]) -> list[str]:
+    candidates: list[str] = []
     for prev_zh, curr_zh in zip(zh_entries, zh_entries[1:]):
         prev_ja, curr_ja = source_by_id.get(prev_zh.index), source_by_id.get(curr_zh.index)
         if prev_ja is None or curr_ja is None:
-            continue
-        if prev_zh.index in duplicate_source_ids or curr_zh.index in duplicate_source_ids:
-            continue
-        if abs(prev_ja.start - prev_zh.start) > 0.25 or abs(curr_ja.start - curr_zh.start) > 0.25:
             continue
         if not compact_text(prev_zh.text):
             continue
         if compact_text(prev_zh.text) != compact_text(curr_zh.text):
             continue
-        if compact_text(prev_ja.text) == compact_text(curr_ja.text):
+        # A trailing comma vs full stop alone doesn't change a repeated reply.
+        if compact_text(prev_ja.text).rstrip("、。，,") == compact_text(curr_ja.text).rstrip("、。，,"):
             continue
         candidates.append(
             f"{prev_zh.index}->{curr_zh.index}: zh duplicate while ja differs"
@@ -502,9 +513,8 @@ def build_report(args: argparse.Namespace, metrics: dict | None = None) -> str:
         possible_jp_left = possible_japanese_text_left(zh_entries, target_language)
         lines.append(f"japanese_kana_left: {len(jp_left)}")
         lines.append(f"possible_japanese_or_traditional_left: {len(possible_jp_left)}")
-        duplicate_candidates = adjacent_duplicate_candidates(ja_entries, zh_entries)
-        confirmed_ids = {c.index for c in zh_entries for source in ja_entries
-                         if c.index == source.index and abs(c.start - source.start) <= 0.25}
+        confirmed_ids = _confirmed_sources(ja_entries, zh_entries)
+        duplicate_candidates = _duplicate_candidates(confirmed_ids, zh_entries)
         metrics["translation_mapping"] = {"method": "ID plus source-start agreement (1:1 only)",
                                           "assessed_target_cues": len(confirmed_ids),
                                           "unresolved_target_cues": len(zh_entries) - len(confirmed_ids),

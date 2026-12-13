@@ -54,8 +54,16 @@ for catalog in languages.json jp2zh_zh_CN.qm jp2zh_zh_TW.qm; do
     fi
 done
 
-install -m 0644 "$source_root/README.md" "$package_root/app/README.md"
-install -m 0644 "$source_root/README-EN.md" "$package_root/app/README-EN.md"
+# Keep screenshots offline. Link source-only guides to the repository so the
+# portable README has no dangling paths into an absent checkout.
+install -d "$package_root/app/docs/images"
+for image in gui-zh-cn.png gui-en.png; do
+    install -m 0644 "$source_root/docs/images/$image" "$package_root/app/docs/images/$image"
+done
+for readme in README.md README-EN.md; do
+    sed -E 's@\]\(docs/([[:alnum:]_-]+\.md)\)@](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/\1)@g' \
+        "$source_root/$readme" > "$package_root/app/$readme"
+done
 install -m 0644 "$source_root/LICENSE" "$package_root/app/LICENSE"
 install -m 0644 "$source_root/LICENSE" "$package_root/LICENSE"
 install -m 0644 "$source_root/packaging/windows/INSTALL-CN.txt" "$package_root/INSTALL-CN.txt"
