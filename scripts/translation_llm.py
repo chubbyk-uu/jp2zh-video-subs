@@ -8,12 +8,18 @@ class TranslationContextOverflow(Exception):
 
 
 class TranslationLlama(Llama):
+    def __init__(self, model_path: str, *, seed: int = LLAMA_DEFAULT_SEED, **kwargs):
+        super().__init__(model_path=model_path, seed=seed, **kwargs)
+        # llama-cpp-python 0.3.33 replaces zero with its default in __init__.
+        if seed == 0:
+            self.set_seed(0)
+
     def reset_for_file(self, seed: int) -> None:
         """Start a fresh subtitle stream while keeping its model weights loaded."""
         self.reset()
         self._ctx.kv_cache_clear()
         self.set_cache(None)
-        self.set_seed(seed or LLAMA_DEFAULT_SEED)
+        self.set_seed(seed)
 
     def create_completion(self, prompt, *, max_tokens=16, **kwargs):
         if kwargs.get("suffix") is None:

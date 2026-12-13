@@ -1163,7 +1163,7 @@ class MainWindow(QMainWindow):
         self.work_browse.clicked.connect(lambda: self._choose_directory(self.work_edit))
         self.start_button.clicked.connect(self._start)
         self.continue_button.clicked.connect(self._continue_after_gpu_pause)
-        self.cancel_button.clicked.connect(self.controller.cancel)
+        self.cancel_button.clicked.connect(self._cancel_queue)
         self.open_work_button.clicked.connect(self._open_work)
         self.open_output_button.clicked.connect(self._open_output)
         self.asr_combo.currentIndexChanged.connect(self._update_model_status)
@@ -1186,7 +1186,7 @@ class MainWindow(QMainWindow):
         self.controller.task_updated.connect(self._update_task_row)
         self.controller.log_received.connect(self._append_log)
         self.controller.overall_progress_changed.connect(self.overall_progress.setValue)
-        self.controller.running_changed.connect(self._set_running)
+        self.controller.running_changed.connect(self._update_queue_controls)
         self.controller.staged_progress.connect(self._update_staged_progress)
         self.controller.queue_finished.connect(self._queue_finished)
         self.language_manager.language_changed.connect(lambda _code: self.retranslate_ui())
@@ -1288,8 +1288,6 @@ class MainWindow(QMainWindow):
             self._last_english_wrap = current_wrap
             self._last_english_font = self.font_combo.currentFont().family()
         else:
-            if self.translator_combo.currentData():
-                self._last_chinese_translator = TranslatorPreset(self.translator_combo.currentData())
             self._last_chinese_batch_size = self.batch_spin.value()
             self._last_chinese_wrap = current_wrap
             self._last_chinese_font = self.font_combo.currentFont().family()
@@ -1301,7 +1299,11 @@ class MainWindow(QMainWindow):
                 batch, wrap = self._last_english_batch_size, self._last_english_wrap
                 target_font = self._last_english_font
             else:
-                self._populate_translator_combo(new_target, self._last_chinese_translator)
+                # A temporary fallback must not replace the user's last explicit choice.
+                preferred = self._last_chinese_translator
+                if not profile_supports_models(self.vram_combo.currentData(), "anime", preferred):
+                    preferred = TranslatorPreset.GALTRANSL
+                self._populate_translator_combo(new_target, preferred)
                 batch, wrap = self._last_chinese_batch_size, self._last_chinese_wrap
                 target_font = self._last_chinese_font
             self.batch_spin.setValue(batch)
@@ -1346,17 +1348,25 @@ class MainWindow(QMainWindow):
             ])
             self._log_splitter_initialised = True
 
+    @property
+    def _queue_locked(self) -> bool:
+        return self._start_after_probe or self.controller.is_running
+
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._queue_locked:
+            return
         if event.mimeData().hasUrls() and any(url.isLocalFile() for url in event.mimeData().urls()):
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
+        if self._queue_locked:
+            return
         paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
         self.add_paths(paths)
         event.acceptProposedAction()
 
     def add_paths(self, paths: list[Path]) -> int:
-        if self.controller.is_running:
+        if self._queue_locked:
             return 0
         videos = discover_dropped_videos(paths, self.recursive_check.isChecked())
         existing = {os.path.normcase(task.video) for task in self.tasks}
@@ -1494,6 +1504,8 @@ class MainWindow(QMainWindow):
             target.setCursorPosition(0)
 
     def _show_advanced_settings(self) -> None:
+        if self._queue_locked:
+            return
         snapshot = self.advanced_dialog.snapshot()
         if self.advanced_dialog.exec() != QDialog.DialogCode.Accepted:
             self.advanced_dialog.restore_snapshot(snapshot)
@@ -1552,12 +1564,7 @@ class MainWindow(QMainWindow):
             elif self._memory_probe_only:
                 data["memory_only"] = True
             self._last_device_data = data
-            if self._auto_vram_profile and type(data.get("gpu_total_bytes")) is int:
-                total = data["gpu_total_bytes"]
-                recommended = next((p for p in VRAM_PROFILES if profile_fits_capacity(p, total)), min(VRAM_PROFILES))
-                config = self._config_from_ui()
-                if profile_supports_models(recommended, config.asr, config.active_translator):
-                    self._set_combo_value(self.vram_combo, recommended)
+            self._apply_auto_vram_profile()
         self._refresh_device_status_text()
         self._update_vram_note()
         if self._start_after_probe:
@@ -1567,8 +1574,19 @@ class MainWindow(QMainWindow):
             self._start_after_probe = False
             continuing = self._continue_gpu_after_probe
             self._continue_gpu_after_probe = False
-            self._update_start_actions()
-            self._start(check_memory=True, continue_gpu=continuing)
+            try:
+                self._start(check_memory=True, continue_gpu=continuing)
+            finally:
+                self._update_queue_controls()
+
+    def _apply_auto_vram_profile(self) -> None:
+        total = (self._last_device_data or {}).get("gpu_total_bytes")
+        if not self._auto_vram_profile or type(total) is not int:
+            return
+        recommended = next((p for p in VRAM_PROFILES if profile_fits_capacity(p, total)), min(VRAM_PROFILES))
+        config = self._config_from_ui()
+        if profile_supports_models(recommended, config.asr, config.active_translator):
+            self._set_combo_value(self.vram_combo, recommended)
 
     def _vram_profile_selected(self, _index: int) -> None:
         self._auto_vram_profile = False
@@ -1682,7 +1700,7 @@ class MainWindow(QMainWindow):
     def _update_start_actions(self, compatibility_issue: str | None = None) -> None:
         if compatibility_issue is None:
             compatibility_issue = self._vram_compatibility_issue(self._config_from_ui())
-        idle = not self.controller.is_running and not self._start_after_probe
+        idle = not self._queue_locked
         enabled = idle and not compatibility_issue
         self.start_button.setEnabled(enabled)
         self.start_button.setToolTip(compatibility_issue or self.guidance_label.text())
@@ -1713,10 +1731,10 @@ class MainWindow(QMainWindow):
             task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED)
             for task in self.tasks
         )
-        self.retry_button.setEnabled(not self.controller.is_running and has_retryable)
+        self.retry_button.setEnabled(not self._queue_locked and has_retryable)
 
     def _retry_failed(self) -> int:
-        if self.controller.is_running:
+        if self._queue_locked:
             return 0
         retryable = (TaskStatus.FAILED, TaskStatus.CANCELLED)
         selected_rows = sorted({index.row() for index in self.task_table.selectedIndexes()})
@@ -1779,23 +1797,23 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         retry_action = menu.addAction(self.tr("Retry task"))
         retry_action.setEnabled(
-            not self.controller.is_running and task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED)
+            not self._queue_locked and task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED)
         )
         retry_action.triggered.connect(lambda _checked=False, r=row: self._retry_single_row(r))
 
         if task.status == TaskStatus.COMPLETED:
             reprocess_action = menu.addAction(self.tr("Reprocess with current settings"))
-            reprocess_action.setEnabled(not self.controller.is_running and not self._start_after_probe)
+            reprocess_action.setEnabled(not self._queue_locked)
             reprocess_action.triggered.connect(lambda _checked=False, r=row: self._retry_single_row(r, completed=True))
 
         remove_action = menu.addAction(self.tr("Remove from list"))
-        remove_action.setEnabled(not self.controller.is_running)
+        remove_action.setEnabled(not self._queue_locked)
         remove_action.triggered.connect(lambda _checked=False, r=row: self._remove_single_row(r))
 
         menu.exec(self.task_table.viewport().mapToGlobal(pos))
 
     def _retry_single_row(self, row: int, *, completed: bool = False) -> None:
-        if self.controller.is_running or self._start_after_probe or not (0 <= row < len(self.tasks)):
+        if self._queue_locked or not (0 <= row < len(self.tasks)):
             return
         task = self.tasks[row]
         eligible = (TaskStatus.COMPLETED,) if completed else (TaskStatus.FAILED, TaskStatus.CANCELLED)
@@ -1812,7 +1830,7 @@ class MainWindow(QMainWindow):
             self.current_label.setText(self.tr("Task queued. Start to apply the current settings."))
 
     def _remove_single_row(self, row: int) -> None:
-        if self.controller.is_running or not (0 <= row < len(self.tasks)):
+        if self._queue_locked or not (0 <= row < len(self.tasks)):
             return
         task = self.tasks.pop(row)
         self.task_table.removeRow(row)
@@ -1823,7 +1841,7 @@ class MainWindow(QMainWindow):
         self._update_start_actions()
 
     def _remove_selected(self) -> None:
-        if self.controller.is_running:
+        if self._queue_locked:
             return
         rows = sorted({index.row() for index in self.task_table.selectedIndexes()}, reverse=True)
         for row in rows:
@@ -1836,7 +1854,7 @@ class MainWindow(QMainWindow):
         self._update_start_actions()
 
     def _clear_tasks(self) -> None:
-        if self.controller.is_running:
+        if self._queue_locked:
             return
         self.tasks.clear()
         self._rows_by_id.clear()
@@ -1892,7 +1910,7 @@ class MainWindow(QMainWindow):
             self._start(continue_gpu=True)
 
     def _start(self, *, check_memory: bool = False, continue_gpu: bool = False) -> None:
-        if self._start_after_probe or self.controller.is_running:
+        if self._queue_locked:
             return
         waiting = [task for task in self.tasks if task.status == TaskStatus.WAITING or (
             continue_gpu and task.status == TaskStatus.FAILED and task.gpu_interrupted
@@ -1947,15 +1965,16 @@ class MainWindow(QMainWindow):
             preview = "\n".join(str(path) for path in missing[:8])
             QMessageBox.warning(self, self.tr("Models incomplete"), self.tr("The selected models are missing files:\n{files}").format(files=preview))
             return
+        # Revalidate before reset_for_retry() clears the interrupted tasks' errors.
+        try:
+            config.validate_queue_paths(self.tasks)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, self.tr("Invalid settings"), str(exc))
+            return
         if not check_memory:
-            try:
-                config.validate_queue_paths(self.tasks)
-            except (ValueError, OSError) as exc:
-                QMessageBox.warning(self, self.tr("Invalid settings"), str(exc))
-                return
             self._start_after_probe = True
             self._continue_gpu_after_probe = continue_gpu
-            self._update_start_actions()
+            self._update_queue_controls()
             self._start_device_probe(memory_only=True)
             return
         issue = self._vram_issue(config, check_free=True)
@@ -1990,6 +2009,8 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(config_folder)))
 
     def _open_model_manager(self) -> None:
+        if self._queue_locked:
+            return
         config = self._config_from_ui()
         keys = required_model_keys(
             config.asr.value,
@@ -2052,6 +2073,8 @@ class MainWindow(QMainWindow):
         )
 
     def _restore_all_defaults(self) -> None:
+        if self._queue_locked:
+            return
         answer = QMessageBox.question(
             self,
             self.tr("Restore all defaults"),
@@ -2108,15 +2131,26 @@ class MainWindow(QMainWindow):
         self.log_edit.setTextCursor(cursor)
         self.log_edit.ensureCursorVisible()
 
-    def _set_running(self, running: bool) -> None:
-        self.cancel_button.setEnabled(running)
+    def _cancel_queue(self) -> None:
+        if self._start_after_probe:
+            # A startup probe can also be serving a normal device refresh.
+            self._start_after_probe = False
+            self._continue_gpu_after_probe = False
+            self._update_queue_controls()
+        else:
+            self.controller.cancel()
+
+    def _update_queue_controls(self) -> None:
+        locked = self._queue_locked
+        self.cancel_button.setEnabled(locked)
+        self.setAcceptDrops(not locked)
         for widget in (
             self.add_files_button, self.add_folder_button, self.remove_button, self.clear_button,
             self.settings_group, self.common_group,
         ):
-            widget.setEnabled(not running)
+            widget.setEnabled(not locked)
         self._update_retry_button()
-        self.reset_settings_action.setEnabled(not running)
+        self.reset_settings_action.setEnabled(not locked)
         self._update_start_actions()
 
     def _restore_settings(self) -> None:
@@ -2144,12 +2178,6 @@ class MainWindow(QMainWindow):
         self.output_edit.setText(output_dir)
         self.work_edit.setText(work_dir)
         self._set_combo_value(self.asr_combo, self.settings.value("asr", defaults.asr.value, str))
-        try:
-            self._last_chinese_translator = TranslatorPreset(
-                self.settings.value("last_chinese_translator", defaults.translator.value, str)
-            )
-        except ValueError:
-            self._last_chinese_translator = defaults.translator
         self._last_chinese_font = self.settings.value("last_chinese_font", defaults.bilingual_font, str)
         self._last_english_font = self.settings.value("last_english_font", "Arial", str)
         self._last_chinese_batch_size = self.settings.value(
@@ -2176,6 +2204,13 @@ class MainWindow(QMainWindow):
             )
         except ValueError:
             restored_translator = defaults.translator
+        previous = restored_translator if restored_target != TargetLanguage.ENGLISH else defaults.translator
+        try:
+            self._last_chinese_translator = TranslatorPreset(
+                self.settings.value("last_chinese_translator", previous.value, str)
+            )
+        except ValueError:
+            self._last_chinese_translator = previous
         self._target_change_guard = True
         try:
             self._set_combo_value(self.target_language_combo, restored_target.value)
@@ -2207,6 +2242,7 @@ class MainWindow(QMainWindow):
         profile = self.settings.value("vram_profile", 0, int)
         self._auto_vram_profile = profile not in VRAM_PROFILES
         self._set_combo_value(self.vram_combo, profile if not self._auto_vram_profile else DEFAULT_VRAM_PROFILE)
+        self._apply_auto_vram_profile()
         self.context_spin.setValue(self.settings.value("context", defaults.context_size, int))
         self.batch_spin.setValue(self.settings.value("batch", defaults.translate_batch_size, int))
         opencc_value = self.settings.value("opencc_config", defaults.opencc_config, str)
@@ -2287,7 +2323,6 @@ class MainWindow(QMainWindow):
     def _save_settings(self) -> None:
         config = self._config_from_ui()
         if config.target_language != TargetLanguage.ENGLISH:
-            self._last_chinese_translator = config.translator
             self._last_chinese_font = config.bilingual_font
             self._last_chinese_batch_size = config.translate_batch_size
             self._last_chinese_wrap = config.display_wrap_max_chars

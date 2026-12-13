@@ -648,7 +648,6 @@ def sentences_from_alignment(
             prev = segments[-1][-1]
             gap = tok[1] - prev[2]
             ellipsis_boundary = not ellipsis_hard_split and "…" in prev[0]
-            gap_before_compression = gap
             if split_internal_gaps and (
                 gap > max_internal_gap or (ellipsis_boundary and gap > ELLIPSIS_SPLIT_GAP_SECONDS)
             ):
@@ -658,11 +657,13 @@ def sentences_from_alignment(
                         clip_duration=clip_duration, max_char_seconds=max_char_seconds,
                     )
                 boundary = unit_start + idx
-                gap_before_compression = uncompressed_times[boundary][1] - uncompressed_times[boundary - 1][2]
+                # Character duration caps can inflate a pause. Use the same
+                # conservative estimate for splitting and for fragment joining.
+                gap = min(gap, uncompressed_times[boundary][1] - uncompressed_times[boundary - 1][2])
             if (
                 split_internal_gaps
                 and ellipsis_boundary
-                and min(gap, gap_before_compression) > ELLIPSIS_SPLIT_GAP_SECONDS
+                and gap > ELLIPSIS_SPLIT_GAP_SECONDS
             ):
                 segments.append([tok])
                 continue
@@ -670,7 +671,7 @@ def sentences_from_alignment(
             right_text = "".join(t[0] for t in tokens[idx : min(len(tokens), idx + 8)])
             if (
                 split_internal_gaps
-                and min(gap, gap_before_compression) > max_internal_gap
+                and gap > max_internal_gap
                 and not should_keep_across_internal_gap(left_text, right_text, gap, max_internal_gap)
             ):
                 segments.append([tok])

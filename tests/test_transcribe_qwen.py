@@ -533,6 +533,15 @@ def test_internal_gap_keeps_verb_conjugation_fragment():
     assert [e.text for e in entries] == ["出ちゃうから。"]
 
 
+@pytest.mark.parametrize(("start", "expected"), [(5.4, ["使って。"]), (7.1, ["使っ", "て。"])])
+def test_fragment_gap_ignores_time_added_by_character_duration_cap(start, expected):
+    entries = aligned_entries(
+        "使って。", [("使", 0.0, 0.2), ("っ", 0.2, 0.4), ("て", start, 7.6)],
+        max_internal_gap=1.5, max_char_seconds=0.5,
+    )
+    assert [entry.text for entry in entries] == expected
+
+
 def test_internal_gap_keeps_noda_sentence_tail():
     chars = [
         ("ど", 0.0, 0.1),

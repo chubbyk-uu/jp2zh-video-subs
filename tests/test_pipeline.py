@@ -758,6 +758,9 @@ def test_asr_provenance_rejects_config_change(tmp_path, monkeypatch):
     assert asr_provenance_matches(manifest, args, audio, ja, meta)
 
     old_payload = json.loads(manifest.read_text())
+    old_payload["processing_schema"] = "asr-scene-timestamps-7"
+    manifest.write_text(json.dumps(old_payload))
+    assert not asr_provenance_matches(manifest, args, audio, ja, meta)
     old_payload.pop("processing_schema")
     manifest.write_text(json.dumps(old_payload))
     assert not asr_provenance_matches(manifest, args, audio, ja, meta)
@@ -2046,6 +2049,17 @@ def test_japanese_only_skips_translation_and_resumes_after_cleanup(tmp_path, mon
     assert completed["outputs"] == {"ja_srt": str(out / "clip.ja.srt")}
     assert completed["no_japanese_cues"] is (not japanese)
     stages.clear()
+    path = work / "clip" / "clip.ja.finished.json"
+    record = json.loads(path.read_text())
+    assert "translator" not in record["key"]["settings"]
+    assert record["key"]["asr_processing_schema"] == "asr-scene-timestamps-7"
+    args[args.index("sugoi")] = "galtransl"
+    args.extend(["--translate-seed", "0"])
+    pipeline.main()
+    assert not stages
+    # Existing Anime receipts from v0.1.5 should still work after a translator switch.
+    record["key"]["settings"]["translator"] = "sugoi"
+    pipeline.atomic_write_json(path, record)
     pipeline.main()
     assert not stages
     completed = next(event for event in map(json.loads, event_log.read_text().splitlines())
@@ -2548,6 +2562,120 @@ def staged_sample(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "run_stage_command", run_stage)
     monkeypatch.setattr(pipeline.StagedTranslation, "close", lambda _: sample.release())
     return sample
+
+
+@pytest.fixture
+def serial_japanese(staged_sample):
+    sample = staged_sample
+    sys.argv[1:3] = [str(sample.video), "--japanese-only"]
+    sys.argv.remove("--reuse-translation-model")
+    sample.output = sample.output.with_name("sample.ja.srt")
+    return sample
+
+
+@pytest.mark.parametrize("change", ["after_extract", "video", "audio", "model", "after_cleanup"])
+def test_serial_japanese_rejects_changed_inputs(serial_japanese, monkeypatch, change):
+    import video_to_zh_srt as pipeline
+
+    sample = serial_japanese
+    sys.argv.extend(["--cleanup-policy", "final_only"])
+    audio = sample.work / "sample.wav"
+    run_stage, extract, cleanup = pipeline.run_stage_command, pipeline.extract_audio, pipeline.cleanup_intermediate_files
+
+    def extract_and_change(*args, **kwargs):
+        assert kwargs["expected_source"] == pipeline.file_stat_identity(sample.video)
+        result = extract(*args, **kwargs)
+        if change == "after_extract":
+            sample.video.write_bytes(b"replaced before ASR")
+        return result
+
+    def change_during_asr(stage, *args, **kwargs):
+        run_stage(stage, *args, **kwargs)
+        if change in ("video", "audio", "model"):
+            {"video": sample.video, "audio": audio, "model": sample.video.parent / "anime"}[change].write_bytes(
+                b"replaced during ASR"
+            )
+
+    def cleanup_and_change(*args):
+        result = cleanup(*args)
+        if change == "after_cleanup":
+            sample.video.write_bytes(b"replaced after cleanup")
+        return result
+
+    monkeypatch.setattr(pipeline, "extract_audio", extract_and_change)
+    monkeypatch.setattr(pipeline, "run_stage_command", change_during_asr)
+    monkeypatch.setattr(pipeline, "cleanup_intermediate_files", cleanup_and_change)
+    with pytest.raises(RuntimeError, match="changed"):
+        main()
+    assert not (sample.work / "sample.ja.finished.json").exists()
+    events = [json.loads(line)["event"] for line in sample.events.read_text().splitlines()]
+    assert "job_failed" in events and "job_completed" not in events
+    if change != "after_cleanup":
+        assert audio.exists() and not sample.output.exists()
+        assert "stage_failed" in events and not asr_manifest_path(sample.work / "sample.ja.srt").exists()
+    if change == "after_extract":
+        assert sample.stages == ["extract"]
+
+
+def test_serial_japanese_uses_verified_models_after_cache_hit(serial_japanese, monkeypatch):
+    import video_to_zh_srt as pipeline
+
+    sample = serial_japanese
+    main()
+    sample.output.unlink()
+    sample.stages.clear()
+    anime = sample.video.parent / "anime"
+    initial = pipeline.model_identity(anime)
+    original = pipeline.process_asr_stage
+
+    def replace_after_hit(*args, **kwargs):
+        original(*args, **kwargs)
+        anime.write_bytes(b"new weights after cache hit")
+
+    monkeypatch.setattr(pipeline, "process_asr_stage", replace_after_hit)
+    main()
+    assert not sample.stages
+    record = json.loads((sample.work / "sample.ja.finished.json").read_text())
+    assert record["key"]["models"][0] == initial != pipeline.model_identity(anime)
+    monkeypatch.setattr(pipeline, "process_asr_stage", original)
+    main()
+    assert sample.stages == ["asr"]
+
+
+def test_serial_japanese_accepts_explicit_wav_without_video_receipt(serial_japanese, monkeypatch):
+    import video_to_zh_srt as pipeline
+
+    sample = serial_japanese
+    sample.work.mkdir(parents=True)
+    (sample.work / "sample.wav").write_bytes(b"manual audio")
+    sys.argv.remove("--resume")
+    sys.argv.append("--reuse-existing-audio")
+    monkeypatch.setattr(pipeline, "run", lambda *_: pytest.fail("unexpected extraction"))
+    main()
+    assert sample.stages == ["asr"] and sample.output.is_file()
+    assert not (sample.work / "sample.ja.finished.json").exists()
+
+
+def test_explicit_zero_seed_rejects_legacy_translation_and_finished_cache(staged_sample):
+    import video_to_zh_srt as pipeline
+
+    sample = staged_sample
+    sys.argv.extend(["--translate-seed", "0"])
+    main()
+    for suffix, keys in (("finished", ("key", "settings")), ("translation", ()), ("raw", ("key",))):
+        path = sample.work / f"sample.zh-Hans.{suffix}.json"
+        record = json.loads(path.read_text())
+        settings = record
+        for key in keys:
+            settings = settings[key]
+        assert settings.pop("explicit_zero_seed") is True
+        pipeline.atomic_write_json(path, record)
+    sample.stages.clear()
+    main()
+    assert sample.stages == ["translate"]
+    sample.stages.clear()
+    main()
+    assert not sample.stages
 
 
 def test_staged_audio_replacement_during_asr_never_commits_or_reports_success(staged_sample, monkeypatch):

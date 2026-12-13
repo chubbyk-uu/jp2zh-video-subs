@@ -96,7 +96,7 @@ SUGOI_MODEL = PROJECT_ROOT / "models" / "Sugoi-14B-Ultra-GGUF" / "Sugoi-14B-Ultr
 ANIME_PREFIX_SKIP = {"language", "min_cue_seconds", "text_backend"}
 CLEANUP_POLICIES = ("keep_all", "delete_audio", "final_only")
 MANIFEST_SCHEMA = 2
-ASR_PROCESSING_SCHEMA = "asr-scene-timestamps-7"
+ASR_PROCESSING_SCHEMA = {"anime": "asr-scene-timestamps-7", "qwen": "asr-scene-timestamps-8"}
 FFMPEG_AUDIO_SETTINGS = {
     "channels": 1,
     "sample_rate": 16000,
@@ -513,6 +513,9 @@ def translation_provenance(
         "lead_out_seconds": getattr(args, "lead_out_seconds", 0.5),
         "min_display_seconds": getattr(args, "min_display_seconds", 1.5),
     }
+    if payload["seed"] == 0:
+        # Earlier versions substituted llama.cpp's default for an explicit zero.
+        payload["explicit_zero_seed"] = True
     profile = VRAM_PROFILES.get(getattr(args, "vram_profile", None))
     if profile is not None:
         if profile.translation_gpu_layers is not None:
@@ -620,6 +623,15 @@ def asr_models_identity(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
+def uses_verified_outputs(args: argparse.Namespace) -> bool:
+    # Explicitly supplied WAVs may have no link to the video. Do not issue a
+    # video completion receipt for them. --resume takes precedence over reuse.
+    return getattr(args, "queue_manifest", None) is not None or (
+        getattr(args, "japanese_only", False)
+        and (getattr(args, "resume", False) or not getattr(args, "reuse_existing_audio", False))
+    )
+
+
 def asr_provenance(
     args: argparse.Namespace,
     audio: Path,
@@ -633,7 +645,7 @@ def asr_provenance(
     # recognition to the verified source and extraction settings plus WAV bytes.
     audio_input = hashed_output_identity(audio)
     origin = read_json_object(audio_manifest_path(audio))
-    if getattr(args, "queue_manifest", None) is not None and (
+    if uses_verified_outputs(args) and (
         origin is None or origin.get("output") != audio_input
     ):
         raise RuntimeError(f"Audio changed after extraction: {audio}")
@@ -644,7 +656,7 @@ def asr_provenance(
     payload: dict[str, object] = {
         "schema": MANIFEST_SCHEMA,
         "stage": "asr",
-        "processing_schema": ASR_PROCESSING_SCHEMA,
+        "processing_schema": ASR_PROCESSING_SCHEMA[args.asr],
         "backend": args.asr,
         "settings": asdict(cfg),
         "input": audio_input,
@@ -1560,6 +1572,7 @@ def process_asr_stage(
     ja_meta = ja_srt.with_suffix(ja_srt.suffix + ".meta.json")
     asr_manifest = asr_manifest_path(ja_srt)
     transcribe_command = build_qwen_command(args, audio, ja_srt, ja_meta)
+    verify_inputs = uses_verified_outputs(args)
     if (
         args.resume
         and asr_provenance_matches(asr_manifest, args, audio, ja_srt, ja_meta)
@@ -1573,10 +1586,14 @@ def process_asr_stage(
             events.emit("stage_failed", **_failure_fields(exc), **_stage_fields(video, job_index, job_total, "asr"))
             raise
         asr_manifest.unlink(missing_ok=True)
+        fields = _stage_fields(video, job_index, job_total, "asr")
         try:
+            if verify_inputs:
+                verify_staged_source(video, audio)
             models = asr_models_identity(args)
-        except OSError:
-            models = None
+        except (OSError, RuntimeError) as exc:
+            events.emit("stage_failed", **_failure_fields(exc), **fields)
+            raise
         run_stage_command(
             "asr",
             transcribe_command,
@@ -1588,12 +1605,12 @@ def process_asr_stage(
             job_total,
             emit_completed=False,
         )
-        fields = _stage_fields(video, job_index, job_total, "asr")
         try:
-            if models is None:
-                write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta)
-            else:
-                write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta, models)
+            if verify_inputs:
+                verify_staged_source(video, audio)
+                if models != asr_models_identity(args):
+                    raise RuntimeError("ASR model changed during transcription")
+            write_asr_provenance(asr_manifest, args, audio, ja_srt, ja_meta, models)
         except Exception as exc:
             events.emit("stage_failed", **_failure_fields(exc), **fields)
             raise
@@ -1931,13 +1948,15 @@ def finished_job_key(
         settings = {
             key: value for key, value in settings.items()
             if not key.startswith(("translate", "bilingual")) and key not in {
-                "target_language", "context_size", "display_wrap_max_chars", "lead_out_seconds",
+                "translator", "target_language", "context_size", "display_wrap_max_chars", "lead_out_seconds",
                 "min_display_seconds", "glossary", "no_glossary", "opencc_config",
                 "colour_by_speaker", "gender_confidence", "output_japanese",
             }
         }
     else:
         settings.pop("japanese_only", None)
+        if settings.get("translate_seed") == 0:
+            settings["explicit_zero_seed"] = True
     if not settings.get("output_japanese"):
         settings.pop("output_japanese", None)
     profile = VRAM_PROFILES.get(settings.pop("vram_profile", None))
@@ -1987,7 +2006,7 @@ def finished_job_key(
         "models": models,
         "glossary": glossary_identity,
     }
-    key["asr_processing_schema"] = ASR_PROCESSING_SCHEMA
+    key["asr_processing_schema"] = ASR_PROCESSING_SCHEMA[args.asr]
     return key
 
 
@@ -2601,6 +2620,7 @@ def main() -> None:
         require_file(QUALITY_REPORT_SCRIPT, "quality report script")
 
     staged = args.queue_manifest is not None
+    verified_outputs = uses_verified_outputs(args)
     if staged:
         input_path = args.queue_manifest.resolve()
         run_id, task_ids, videos = read_queue_manifest(input_path)
@@ -2699,13 +2719,13 @@ def main() -> None:
                               f"text_batch={getattr(asr_cfg, 'text_batch_size', 0) or asr_cfg.batch_size}, "
                               f"translator={None if args.japanese_only else args.translator}, "
                               f"VRAM profile={args.vram_profile}")
-                initial_source = file_stat_identity(job.video) if staged else None
+                initial_source = file_stat_identity(job.video) if verified_outputs else None
                 manifest = audio_manifest_path(job.audio)
                 resume_audio = (
                     args.resume
                     and audio_provenance_matches(manifest, job.video, job.audio)
                 )
-                if (args.resume or staged) and not resume_audio:
+                if (args.resume or verified_outputs) and not resume_audio:
                     manifest.unlink(missing_ok=True)
                 with ExitStack() as extraction_resources:
                     if staged and not resume_audio:
@@ -2840,6 +2860,8 @@ def main() -> None:
                     stored_asr = read_json_object(asr_manifest_path(ja_srt)) or {}
                     if isinstance(stored_asr.get("models"), dict):
                         asr_models_by_job[job.index] = stored_asr["models"]
+                    elif args.japanese_only:
+                        raise RuntimeError(f"Missing ASR model identity: {ja_srt}")
                 else:
                     fields = _stage_fields(job.video, job.index, total, "asr")
                     if job.index in resumed_asr:
@@ -2927,6 +2949,10 @@ def main() -> None:
                 log.close()
 
         def process(job: VideoJob) -> None:
+            # Serial Japanese-only runs use the same validated ASR snapshot
+            # as staged queues, before final_only removes the manifest.
+            if verified_outputs and not staged:
+                transcribe(job)
             job_fields = {"video": job.video, "job_index": job.index, "job_total": total}
             print(f"\n[{job.index}/{total}]", flush=True)
             try:
@@ -2938,9 +2964,9 @@ def main() -> None:
                         log.close()
                 recorded_key = (
                     finished_job_key(translate_config, job, asr_models=asr_models_by_job.get(job.index))
-                    if staged or args.japanese_only else None
+                    if verified_outputs else None
                 )
-                if not staged:
+                if not verified_outputs:
                     terms_report = process_video(
                         translate_config,
                         job.video,
@@ -2951,7 +2977,6 @@ def main() -> None:
                         cancel_token=cancel_token,
                         job_index=job.index,
                         job_total=total,
-                        asr_prepared=staged,
                     )
                 else:
                     log = JobLog(job.job_dir / "pipeline.log")
@@ -2976,11 +3001,8 @@ def main() -> None:
                 if terms_report is not None:
                     outputs["terms"] = terms_report
                 if recorded_key is not None:
-                    if staged:
-                        if recorded_key["source"] != file_stat_identity(job.video):
-                            raise RuntimeError(f"Source video changed before recording results: {job.video}")
-                        if not args.japanese_only and recorded_key["models"][0] != current_translation_model():
-                            raise TranslationSessionError("Translation model changed before recording results")
+                    if not args.japanese_only and recorded_key["models"][0] != current_translation_model():
+                        raise TranslationSessionError("Translation model changed before recording results")
                     receipts = {name: hashed_output_identity(path) for name, path in outputs.items()}
                     if staged and not args.japanese_only:
                         receipts["review"] = hashed_output_identity(translation_review_path(job.output))
@@ -2991,6 +3013,8 @@ def main() -> None:
                         receipts["quality"] = hashed_output_identity(quality_path)
                     for name, (_, copied) in subtitle_copy_paths(job.video, outputs, args).items():
                         receipts[name] = hashed_output_identity(copied)
+                    if recorded_key["source"] != file_stat_identity(job.video):
+                        raise RuntimeError(f"Source video changed before recording results: {job.video}")
                     atomic_write_json(finished_job_path(job, target), {
                         "key": recorded_key, "receipts": receipts,
                         "outputs": {name: str(path) for name, path in outputs.items()},
@@ -3010,9 +3034,12 @@ def main() -> None:
         pending_jobs = []
         for job in jobs:
             matched = False
-            if (staged or args.japanese_only) and args.resume:
+            if verified_outputs and args.resume:
                 try:
                     record = read_json_object(finished_job_path(job, target))
+                    if record and args.japanese_only:
+                        # v0.1.5 included the inactive translator in Japanese-only keys.
+                        record["key"]["settings"].pop("translator", None)
                     if record and record.get("key") == finished_job_key(translate_config, job):
                         receipts = record["receipts"]
                         outputs = record["outputs"]

@@ -297,20 +297,28 @@ def test_staged_translation_loads_once_resets_each_video_and_closes(tmp_path, mo
     ]
 
 
-def test_translation_llama_reset_clears_kv_and_restores_initial_seed():
+@pytest.mark.parametrize("seed", [0, -1, 42])
+def test_translation_llama_reset_clears_kv_and_restores_initial_seed(monkeypatch, seed):
     from types import SimpleNamespace
 
-    from translation_llm import LLAMA_DEFAULT_SEED, TranslationLlama
+    from translation_llm import LLAMA_DEFAULT_SEED, Llama, TranslationLlama
 
     calls = []
-    fake = SimpleNamespace(
-        reset=lambda: calls.append("reset"),
-        _ctx=SimpleNamespace(kv_cache_clear=lambda: calls.append("kv")),
-        set_cache=lambda value: calls.append(("cache", value)),
-        set_seed=lambda value: calls.append(("seed", value)),
-    )
-    TranslationLlama.reset_for_file(fake, 0)
-    assert calls == ["reset", "kv", ("cache", None), ("seed", LLAMA_DEFAULT_SEED)]
+
+    def fake_init(self, *, model_path, seed):
+        self._seed = seed or LLAMA_DEFAULT_SEED
+        self._ctx = SimpleNamespace(kv_cache_clear=lambda: calls.append("kv"))
+
+    monkeypatch.setattr(Llama, "__init__", fake_init)
+    monkeypatch.setattr(Llama, "close", lambda self: None)
+    model = TranslationLlama("stub.gguf", seed=seed)
+    assert model._seed == seed
+    model.reset = lambda: calls.append("reset")
+    model.set_cache = lambda value: calls.append(("cache", value))
+    model._seed = 123
+    model.reset_for_file(seed)
+    assert model._seed == seed
+    assert calls == ["reset", "kv", ("cache", None)]
 
 
 def test_staged_translation_rejects_replaced_weights(tmp_path, monkeypatch):

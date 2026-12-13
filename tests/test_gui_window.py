@@ -332,6 +332,36 @@ def test_english_target_persists_and_keeps_last_chinese_translator(tmp_path):
         second.close()
 
 
+@pytest.mark.parametrize("profile,target", [(10, "zh-Hant"), (8, "zh-Hans"), (6, "zh-Hant"), (4, "zh-Hans")])
+def test_switch_back_from_english_uses_compatible_model_without_forgetting_sakura(tmp_path, profile, target):
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    window = MainWindow(settings=settings)
+    try:
+        select = window._set_combo_value
+        select(window.translator_combo, "sakura")
+        select(window.target_language_combo, "en")
+        select(window.vram_combo, profile)
+        window._vram_profile_selected(window.vram_combo.currentIndex())
+        assert window.translator_combo.currentData() == "sugoi" and not window.start_button.isEnabled()
+        select(window.target_language_combo, target)
+        assert window.translator_combo.currentData() == "galtransl" and window.start_button.isEnabled()
+        assert window.batch_spin.isEnabled()
+    finally:
+        window.close()
+
+    reopened = MainWindow(settings=settings)
+    try:
+        assert reopened.translator_combo.currentData() == "galtransl"
+        select(reopened.vram_combo, 12)
+        select(reopened.target_language_combo, "en")
+        select(reopened.target_language_combo, target)
+        assert reopened.translator_combo.currentData() == "sakura"
+    finally:
+        reopened.close()
+
+
 def test_restore_defaults_uses_target_language_translation_defaults(tmp_path):
     application()
     window = MainWindow(settings=window_settings(tmp_path))
@@ -600,6 +630,69 @@ def test_missing_model_files_blocks_start_and_shows_paths(tmp_path, monkeypatch)
         window.close()
 
 
+@pytest.mark.parametrize("outcome", ["cancel", "failed", "collision", "success"])
+def test_start_probe_guards_queue_until_launch_or_abort(tmp_path, monkeypatch, outcome):
+    from jp2zh_gui.models import GuiTask, TaskStatus
+
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    window = MainWindow(settings=settings)
+    video = tmp_path / "clip.mp4"
+    other = tmp_path / "other" / "clip.mkv"
+    other.parent.mkdir()
+    video.touch()
+    other.touch()
+    launched, warnings = [], []
+    monkeypatch.setattr(window_module, "missing_model_files", lambda _: [])
+    monkeypatch.setattr(window_module, "ModelDownloadDialog", lambda *a, **kw: pytest.fail("model manager opened"))
+    monkeypatch.setattr(window._device_probe, "start", lambda *_: None)
+    data = {"torch_cuda": True, "gpu_total_bytes": 12 * 1024**3, "gpu_free_bytes": 10 * 1024**3}
+    monkeypatch.setattr(window._device_probe, "readAllStandardOutput", lambda: json.dumps(data).encode())
+    monkeypatch.setattr(window._device_probe, "readAllStandardError", lambda: b"")
+    monkeypatch.setattr(window.controller, "_launch", lambda command: launched.append(command))
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    try:
+        window.output_edit.setText(str(tmp_path / "out"))
+        window.work_edit.setText(str(tmp_path / "work"))
+        window.add_paths([video])
+        task = window.tasks[0]
+        task.status, task.gpu_interrupted, task.error = TaskStatus.FAILED, True, "OOM"
+        window._continue_after_gpu_pause()
+        assert window._start_after_probe and window.cancel_button.isEnabled()
+        assert not window.acceptDrops() and not window.reset_settings_action.isEnabled()
+        for widget in (window.output_edit, window.model_manager_button, window.vram_combo,
+                       window.add_files_button, window.retry_button, window.clear_button):
+            assert not widget.isEnabled()
+        window._open_model_manager()
+        window._clear_tasks()
+        window._remove_single_row(0)
+        assert window.add_paths([other]) == window._retry_failed() == 0
+        assert window.tasks == [task]
+        if outcome == "cancel":
+            window.cancel_button.click()
+        elif outcome == "collision":
+            # Simulate a late conflict even if the GUI is locked.
+            window.tasks.append(GuiTask(other))
+        window._device_probe_finished(1 if outcome == "failed" else 0, QProcess.ExitStatus.NormalExit)
+        assert bool(launched) == (outcome == "success")
+        assert bool(warnings) == (outcome in ("failed", "collision"))
+        if outcome == "collision":
+            assert "collision" in warnings[0]
+        if outcome == "success":
+            assert window.controller.is_running and not window.model_manager_button.isEnabled()
+            assert not window.acceptDrops() and "--resume" in launched[0]
+            window.controller._finish_queue()
+        else:
+            assert task.status == TaskStatus.FAILED and task.gpu_interrupted and task.error == "OOM"
+        assert window.acceptDrops() and window.model_manager_button.isEnabled()
+        assert window.reset_settings_action.isEnabled() and not window.cancel_button.isEnabled()
+    finally:
+        if window.controller.is_running:
+            window.controller._finish_queue()
+        window.close()
+
+
 @pytest.mark.parametrize("profile,total,free,starts", [
     (12, 8, 7, False), (12, 12, 6, False), (12, 12, 9, True),
     (4, 4, 3, True), (4, 4, 2, False), (4, 3, 3, False),
@@ -855,6 +948,24 @@ def test_queue_finish_can_open_output_folder(tmp_path, monkeypatch):
         window.open_output_on_finish_action.setChecked(True)
         window._queue_finished()
         assert opened == [True]
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("capacity", [4, 6, 8, 10])
+def test_restore_defaults_reapplies_known_gpu_capacity(tmp_path, monkeypatch, capacity):
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    settings.setValue("vram_profile", 4)
+    window = MainWindow(settings=settings)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    try:
+        window._last_device_data = {"torch_cuda": True, "gpu_total_bytes": capacity * 1024**3}
+        window._restore_all_defaults()
+        assert window._auto_vram_profile and window.vram_combo.currentData() == capacity
+        assert window.start_button.isEnabled()
+        assert window._device_probe.state() == QProcess.ProcessState.NotRunning
     finally:
         window.close()
 
