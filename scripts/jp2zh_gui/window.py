@@ -75,6 +75,7 @@ from .models import (
     deserialize_pending_queue,
     discover_dropped_videos,
     missing_model_files,
+    queue_percent,
     serialize_pending_queue,
     task_report_paths,
     unavailable_model_states,
@@ -658,6 +659,10 @@ class MainWindow(QMainWindow):
         self._memory_probe_only = False
         self._start_after_probe = False
         self._continue_gpu_after_probe = False
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._refresh_elapsed)
+        self._stage_counts: dict[str, tuple[int, int]] = {}
         self._probe_timeout = QTimer(self)
         self._probe_timeout.setSingleShot(True)
         self._probe_timeout.timeout.connect(self._device_probe.kill)
@@ -918,6 +923,9 @@ class MainWindow(QMainWindow):
 
         progress_row = QHBoxLayout()
         self.current_label = QLabel()
+        self.current_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.current_label.setWordWrap(True)
+        self.current_label.setMaximumWidth(620)
         self.overall_progress = QProgressBar()
         self.overall_progress.setRange(0, 100)
         self.log_toggle = QCheckBox()
@@ -1187,6 +1195,7 @@ class MainWindow(QMainWindow):
         self.controller.log_received.connect(self._append_log)
         self.controller.overall_progress_changed.connect(self.overall_progress.setValue)
         self.controller.running_changed.connect(self._update_queue_controls)
+        self.controller.running_changed.connect(self._track_queue_time)
         self.controller.staged_progress.connect(self._update_staged_progress)
         self.controller.queue_finished.connect(self._queue_finished)
         self.language_manager.language_changed.connect(lambda _code: self.retranslate_ui())
@@ -1388,37 +1397,15 @@ class MainWindow(QMainWindow):
             return self.tr("Completed (no subtitle cues)")
         if task.status == TaskStatus.COMPLETED and task.review_count:
             return self.tr("Completed ({count} cues need review)").format(count=task.review_count)
+        if task.status == TaskStatus.FAILED and task.outputs:
+            return self.tr("Failed during {step} · check existing subtitles").format(step=self._operation_text(task))
         if task.status in (TaskStatus.WAITING, TaskStatus.FAILED, TaskStatus.CANCELLED) and not task.source_available:
             return self.tr("Source video unavailable")
-        if task.status == TaskStatus.RUNNING and task.stage:
-            details = {
-                "prepare_asr": self.tr("Preparing Japanese ASR"),
-                "load_translation": self.tr("Loading translation model"),
-                "generate_ass": self.tr("Generating bilingual ASS"),
-                "generate_quality": self.tr("Generating quality report"),
-                "anime_loading": self.tr("Loading Anime model"),
-                "anime_recognising": self.tr("Running Anime recognition ({current}/{total})"),
-                "forced_alignment": self.tr("Running forced alignment ({current}/{total})"),
-                "qwen_recognising": self.tr("Running Qwen recognition ({current}/{total})"),
-                "semantic_scenes": self.tr("Analysing semantic scenes"),
-                "speech_segments": self.tr("Analysing speech segments"),
-                "qwen_running": self.tr("Running Qwen Japanese ASR"),
-                "asr_finalising": self.tr("Finalising Japanese subtitles"),
-                "translating": self.tr("Translating subtitles ({current}/{total})"),
-            }
-            if task.detail_key in details:
-                return details[task.detail_key].format(**task.detail_args)
-            if task.detail:
-                return task.detail
-            stages = {
-                "extract": self.tr("Extracting audio"),
-                "asr": self.tr("Japanese ASR"),
-                "translate": self.tr("Chinese translation"),
-                "ass": self.tr("Generating ASS"),
-                "quality": self.tr("Quality check"),
-                "cleanup": self.tr("Cleaning intermediate files"),
-            }
-            return stages.get(task.stage, task.stage)
+        if task.status == TaskStatus.RUNNING:
+            label = self._operation_text(task)
+            if task.operation_started is not None and task.operation_seconds >= 10:
+                label = self.tr("{step} · {seconds}s elapsed").format(step=label, seconds=task.operation_seconds)
+            return label
         statuses = {
             TaskStatus.WAITING: self.tr("Waiting"),
             TaskStatus.RUNNING: self.tr("Processing"),
@@ -1428,10 +1415,125 @@ class MainWindow(QMainWindow):
         }
         return statuses[task.status]
 
+    def _operation_text(self, task: GuiTask) -> str:
+        details = {
+            "waiting_next": self.tr("Waiting for next step"),
+            "prepare_ass": self.tr("Checking ASS inputs"),
+            "prepare_quality": self.tr("Checking quality report inputs"),
+            "quality_structure": self.tr("Checking subtitle structure"),
+            "quality_vad": self.tr("Reanalysing speech in audio"),
+            "quality_coverage": self.tr("Checking speech coverage"),
+            "quality_gaps": self.tr("Analysing subtitle gaps"),
+            "quality_translation": self.tr("Checking translated subtitles"),
+            "quality_write": self.tr("Writing quality report"),
+            "quality_metrics": self.tr("Saving quality statistics"),
+            "export_ja": self.tr("Exporting Japanese subtitles"),
+            "copy_srt": self.tr("Copying translated subtitles"),
+            "copy_ass": self.tr("Copying bilingual subtitles"),
+            "copy_ja": self.tr("Copying Japanese subtitles"),
+            "verify_outputs": self.tr("Verifying output files"),
+            "save_results": self.tr("Saving completion record"),
+            "waiting_exit": self.tr("Waiting for worker to exit"),
+            "prepare_asr": self.tr("Preparing Japanese ASR"),
+            "load_translation": self.tr("Loading translation model"),
+            "generate_ass": self.tr("Generating bilingual ASS"),
+            "generate_quality": self.tr("Generating quality report"),
+            "anime_loading": self.tr("Loading Anime model"),
+            "anime_recognising": self.tr("Running Anime recognition ({current}/{total})"),
+            "forced_alignment": self.tr("Running forced alignment ({current}/{total})"),
+            "qwen_recognising": self.tr("Running Qwen recognition ({current}/{total})"),
+            "semantic_scenes": self.tr("Analysing semantic scenes"),
+            "speech_segments": self.tr("Analysing speech segments"),
+            "qwen_running": self.tr("Running Qwen Japanese ASR"),
+            "asr_finalising": self.tr("Finalising Japanese subtitles"),
+            "translating": self.tr("Translating subtitles ({current}/{total})"),
+        }
+        if task.detail_key == "quality_vad" and task.detail_args.get("total"):
+            return self.tr("Reanalysing speech in audio ({current}/{total})").format(**task.detail_args)
+        if task.detail_key in details:
+            return details[task.detail_key].format(**task.detail_args)
+        if task.detail:
+            return task.detail
+        stages = {
+            "extract": self.tr("Extracting audio"),
+            "asr": self.tr("Japanese ASR"),
+            "translate": self.tr("Translation"),
+            "ass": self.tr("Generating ASS"),
+            "quality": self.tr("Quality check"),
+            "cleanup": self.tr("Cleaning intermediate files"),
+        }
+        return stages.get(task.stage, task.stage or self.tr("Processing"))
+
+    def _track_queue_time(self, running: bool) -> None:
+        self._stage_counts.clear()
+        self.current_label.setStyleSheet("")
+        self.current_label.setToolTip("")
+        if running:
+            self._elapsed_timer.start()
+        else:
+            self._elapsed_timer.stop()
+
+    def _slow_hint(self, task: GuiTask) -> str:
+        if not task.warning_level:
+            return ""
+        if task.warning_level == 1:
+            return self.tr("No recent progress. Check the task log.")
+        if task.detail_key == "quality_vad":
+            return self.tr("Audio analysis may take longer on long videos. Check the task log.")
+        if task.detail_key == "waiting_exit":
+            return self.tr("Outputs were recorded. The worker is still shutting down.")
+        if task.detail_key.startswith("copy_"):
+            return self.tr("Check the video drive and close any program locking the subtitle.")
+        return self.tr("Check free space, write access and file locks in the work and output folders.")
+
+    def _refresh_elapsed(self) -> None:
+        # Do not stat videos, rebuild settings, or persist the queue from a timer.
+        for task in self.tasks:
+            if task.status != TaskStatus.RUNNING or task.operation_started is None:
+                continue
+            previous = task.warning_level
+            task.update_elapsed()
+            if task.warning_level > previous:
+                self._append_log(f"\n{self._task_status_text(task)} · {self._slow_hint(task)}\n")
+            if task.operation_seconds >= 10 and task.task_id in self._rows_by_id:
+                self._display_operation(task, self._task_status_text(task))
+
+    def _display_operation(self, task: GuiTask, label: str) -> None:
+        hint = self._slow_hint(task)
+        cell = self.task_table.item(self._rows_by_id[task.task_id], 1)
+        cell.setText(label)
+        cell.setToolTip(f"{label}\n{hint}" if hint else label)
+        cell.setForeground(QColor("#b35b00") if hint else self.task_table.palette().text())
+        if task.status != TaskStatus.RUNNING:
+            return
+        if self.controller.config.staged_queue:
+            if task.operation_started is None:
+                return
+            if task.detail_key != "waiting_exit":
+                stage = task.detail_key.removeprefix("prepare_") if task.detail_key.startswith("prepare_") else task.stage
+                counts = self._stage_counts.get(stage) if (
+                    task.detail_key.startswith(("prepare_", "quality_", "generate_")) or task.detail_key == "cleanup"
+                ) else None
+                if counts is None:
+                    counts = (sum(item.status == TaskStatus.COMPLETED for item in self.tasks), len(self.tasks))
+                label = f"{label} · {counts[0]}/{counts[1]}"
+        else:
+            label = self.tr("{video} — {status}").format(video=task.video.name[:60], status=label)
+        self.current_label.setStyleSheet("color: #b35b00;" if hint else "")
+        self.current_label.setToolTip(hint)
+        self.current_label.setText(f"{label} · {hint}" if hint else label)
+
     def _task_error_text(self, task: GuiTask) -> str:
         if task.error:
+            if task.outputs and task.detail_key.startswith("copy_") and task.error_code in (
+                "winerror=5", "winerror=32", "winerror=33", "errno=13", "errno=16",
+            ):
+                return self.tr("Check video folder permissions and close any program using the subtitle. {error}").format(
+                    error=task.error,
+                )
             return task.error
         errors = {
+            "incomplete": self.tr("Worker exited without confirming completion"),
             "stage_failed": self.tr("Pipeline stage failed"),
             "job_failed": self.tr("Task failed"),
             "process_crashed": self.tr("Pipeline process crashed"),
@@ -1469,8 +1571,7 @@ class MainWindow(QMainWindow):
         task_text = self._task_status_text(task)
         error_text = self._task_error_text(task)
         status_text = task_text if not error_text else self.tr("{status}: {error}").format(status=task_text, error=error_text)
-        self.task_table.item(row, 1).setText(status_text)
-        self.task_table.item(row, 1).setToolTip(status_text)
+        self._display_operation(task, status_text)
         self.task_table.item(row, 2).setText(f"{task.progress_percent}%")
         output = task.outputs.get("ass") or task.outputs.get("srt") or task.outputs.get("ja_srt")
         output_text = str(output) if output else ""
@@ -1479,9 +1580,7 @@ class MainWindow(QMainWindow):
         self.task_table.item(row, 3).setToolTip("\n".join(
             str(path) for path in (output, japanese_output if japanese_output != output else None) if path is not None
         ))
-        if task.status == TaskStatus.RUNNING and not self.controller.config.staged_queue:
-            self.current_label.setText(self.tr("{video} — {status}").format(video=task.video.name, status=task_text))
-        elif task.status == TaskStatus.FAILED:
+        if task.status == TaskStatus.FAILED:
             self.log_toggle.setChecked(True)
         if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
             self._save_queue_state()
@@ -1750,8 +1849,7 @@ class MainWindow(QMainWindow):
             task.reset_for_retry()
             self._update_task_row(task)
         if self.tasks:
-            total = sum(task.progress_percent for task in self.tasks)
-            self.overall_progress.setValue(round(total / len(self.tasks)))
+            self.overall_progress.setValue(queue_percent(self.tasks))
         self._save_queue_state()
         self._update_retry_button()
         return len(targets)
@@ -1770,6 +1868,22 @@ class MainWindow(QMainWindow):
     def _task_row_double_clicked(self, row: int, _column: int) -> None:
         self._open_task_report(row)
 
+    def _task_diagnostics(self, task: GuiTask) -> str:
+        # Never include command lines, paths, subtitle content, raw errors or log excerpts.
+        device = self._last_device_data or {}
+        info = {
+            "version": APP_VERSION, "build": APP_BUILD, **task.diagnostics,
+            "gpu": device.get("gpu_name"),
+            "status": task.status.value, "progress": task.progress_percent,
+            "step": task.detail_key or task.stage, "elapsed_s": task.operation_seconds,
+            "idle_warning": task.warning_level, "review_count": task.review_count,
+            "error": task.error_key or None, "code": task.error_code or task.error_args.get("code"),
+        }
+        for key in ("gpu_total_bytes", "gpu_free_bytes"):
+            if isinstance(value := device.get(key), int):
+                info[key.replace("_bytes", "_mib")] = value // MIB
+        return json.dumps(info, ensure_ascii=False, indent=2)
+
     def _show_task_context_menu(self, pos: QPoint) -> None:
         item = self.task_table.itemAt(pos)
         if item is None:
@@ -1778,7 +1892,7 @@ class MainWindow(QMainWindow):
         if not (0 <= row < len(self.tasks)):
             return
         task = self.tasks[row]
-        review_path, terms_path = task_report_paths(task)
+        review_path, terms_path = (None, None) if task.status == TaskStatus.RUNNING else task_report_paths(task)
         output = task.outputs.get("ass") or task.outputs.get("srt") or task.outputs.get("ja_srt")
 
         menu = QMenu(self)
@@ -1787,12 +1901,20 @@ class MainWindow(QMainWindow):
         report_action.triggered.connect(lambda _checked=False, r=row: self._open_task_report(r))
 
         open_output_action = menu.addAction(self.tr("Open task output folder"))
-        open_output_action.setEnabled(output is not None and output.parent.exists())
+        open_output_action.setEnabled(output is not None)
         open_output_action.triggered.connect(
             lambda _checked=False, folder=(output.parent if output is not None else None): (
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))) if folder is not None else None
             )
         )
+
+        log_action = menu.addAction(self.tr("Open task log"))
+        log_action.setEnabled(task.log_path is not None)
+        log_action.triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(task.log_path)))
+        )
+        diagnostics_action = menu.addAction(self.tr("Copy diagnostics"))
+        diagnostics_action.triggered.connect(lambda: QApplication.clipboard().setText(self._task_diagnostics(task)))
 
         menu.addSeparator()
         retry_action = menu.addAction(self.tr("Retry task"))
@@ -1822,8 +1944,7 @@ class MainWindow(QMainWindow):
         task.reset_for_retry()
         self._update_task_row(task)
         if self.tasks:
-            total = sum(item.progress_percent for item in self.tasks)
-            self.overall_progress.setValue(round(total / len(self.tasks)))
+            self.overall_progress.setValue(queue_percent(self.tasks))
         self._save_queue_state()
         self._update_retry_button()
         if completed:
@@ -2402,6 +2523,14 @@ class MainWindow(QMainWindow):
             "quality": self.tr("Quality check"),
             "cleanup": self.tr("Cleaning intermediate files"),
         }.get(stage, stage)
+        self._stage_counts[stage] = (done, total)
+        if stage in ("ass", "quality", "cleanup"):
+            for task in self.tasks:
+                if task.stage == stage and task.operation_started is not None and task.task_id in self._rows_by_id:
+                    self._display_operation(task, self._task_status_text(task))
+                    return
+        self.current_label.setStyleSheet("")
+        self.current_label.setToolTip("")
         self.current_label.setText(f"{label} {done}/{total}")
 
     def _queue_finished(self) -> None:
@@ -2412,7 +2541,13 @@ class MainWindow(QMainWindow):
                     task.gpu_interrupted = True
         self._save_queue_state()
         self._update_start_actions()
-        self.current_label.setText(self.tr("Queue finished"))
+        failed = sum(task.status == TaskStatus.FAILED for task in self.tasks)
+        if failed:
+            self.current_label.setText(self.tr("Queue finished · {count} failed").format(count=failed))
+        elif any(task.status == TaskStatus.CANCELLED for task in self.tasks):
+            self.current_label.setText(self.tr("Queue cancelled"))
+        else:
+            self.current_label.setText(self.tr("Queue finished"))
         if self._close_when_finished:
             self._close_when_finished = False
             self.close()

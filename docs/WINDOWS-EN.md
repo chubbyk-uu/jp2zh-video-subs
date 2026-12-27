@@ -34,7 +34,7 @@ For a video called `sample.mp4`, the translated filename uses `.zh-s`, `.zh-t`, 
 
 **Copy subtitles beside video** copies the ASS in bilingual mode or the translated SRT when bilingual output is off. A separate Japanese SRT is copied too if selected. Videos with the same name can collide when they share an output or work folder. Rename the videos or run them in separate batches with different folders.
 
-**After success** can keep all intermediates, remove the extracted audio, or keep only final subtitles, quality reports, and logs. A separate Japanese SRT counts as a final subtitle. Relevant intermediate files are kept for failed or cancelled jobs and translations flagged for review.
+**After success** can keep all intermediates, remove the extracted audio, or keep only final subtitles, quality reports, and logs. A separate Japanese SRT counts as a final subtitle. Intermediate files are kept if the job fails or is cancelled before cleanup, or translations need review.
 
 Double-click a completed job or use its context menu to open available review or terminology reports. Experimental English uses Sugoi. Review those translations manually. Use **Advanced settings…** to adjust Traditional Chinese conversion, the glossary, fonts, and colours. Colouring by speaker gender requires an additional model from the model manager.
 
@@ -57,12 +57,25 @@ All profiles support Japanese-only Anime transcription. The other profiles requi
 - **Finish each video** is the default. Each video's subtitles become available when that job finishes.
 - **Process queue by stage** extracts the audio for all runnable jobs, then transcribes, translates, and produces the final files. It reuses models within each stage, so the first result may arrive later. Audio extraction defaults to one worker, with a two-worker option. One worker is recommended for mechanical drives. [Windows measurements and recovery details](development/STAGED_QUEUE_PLAN.md)
 
+## Reading progress between 95% and 99%
+
+**GitHub releases up to v0.1.5** may still show a quality check while copying subtitles or cleaning up files. Check the last entry in `pipeline.log` in the video's subfolder under the work folder. The percentage alone cannot tell you whether GPU memory ran out.
+
+**In the updated interface**, check the step shown in the job row.
+
+- **95–97%** Optional quality checks include subtitle structure, speech coverage, gaps and report writing. If usable speech regions are missing, the tool may analyse the audio again and show the number of chunks processed.
+- **97–99%** Check the job row for the current operation. Exporting, copying, verifying, cleaning up, saving results and waiting for the worker to exit can all take time. Disabled steps are skipped. Overall progress reaches **100%** once all tasks finish successfully and the worker exits.
+- The current operation shows elapsed time after 10 seconds. An orange hint appears after 30 seconds without progress, followed by troubleshooting advice after 2 minutes. Audio reanalysis uses longer intervals of 90 seconds and 5 minutes. These reminders do not stop the job.
+- Right-click the task and choose **Open task log** for details. Prefer **Copy diagnostics** when reporting issues. It includes the version, device, run settings, operation and error codes, excluding paths, subtitle text and raw logs.
+
 ## Recover after an interruption
 
 | Situation | What to do |
 | --- | --- |
 | The app reports missing models | Open **Manage models…** and select the current configuration again. Click **Refresh** after manually changing model files |
 | A job pauses for GPU memory | Free VRAM or choose a lower profile, then click **Continue unfinished tasks**. The app checks which completed stages can be reused |
+| Copying failed | Check the output folder for existing subtitles. Close any player or editor holding the file open and check that the video drive is connected and writable before retrying |
+| Cleanup or saving the completion record failed | Keep the work folder and select **Resume completed stages**. Staged queues and Japanese-only jobs can verify the outputs and finish interrupted cleanup. Check and back up any modified intermediates before proceeding |
 | You cancelled a job or one video failed | Read the log, fix the issue, and click **Retry failed**. Enable **Resume completed stages** to reuse verified results, then click **Start** |
 | The source is unavailable after restarting | Reconnect the drive, confirm the original path is available, and click **Start** |
 | You want to rerun a completed job | Right-click it and choose **Reprocess with current settings**, then click **Start**. Clear **Resume completed stages** to start over |

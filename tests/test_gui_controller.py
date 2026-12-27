@@ -442,3 +442,136 @@ def test_staged_memory_preflight_error_includes_interrupted_task(tmp_path):
     controller._apply_event(dict(event="batch_failed", **fields))
     assert controller.gpu_memory_failed
     assert task.task_id in controller.interrupted_task_ids
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_last_task_waits_for_real_worker_exit(tmp_path, staged, exit_code):
+    application()
+    controller = PipelineController()
+    tasks = [video_task(tmp_path / f"movie{i}.mp4") for i in range(4)]
+    controller.tasks = tasks
+    controller._runtime_dir = tmp_path / "runtime"
+    controller._runtime_dir.mkdir()
+    if staged:
+        controller._batch_tasks = {t.task_id: t for t in tasks}
+    else:
+        controller.current_task = tasks[-1]
+    for t in tasks[:-1]:
+        t.status = TaskStatus.COMPLETED
+    seen = []
+    controller.overall_progress_changed.connect(seen.append)
+    task = tasks[-1]
+
+    def emit(event, **kwargs):
+        controller._apply_event(dict(event=event, task_id=task.task_id, run_id="runtime", **kwargs))
+
+    emit("job_started", log_path=str(tmp_path / "pipeline.log"))
+    emit("stage_started", stage="quality", status_key="generate_quality")
+    assert task.progress_percent == 95
+    emit("stage_progress", stage="quality", status_key="quality_gaps", progress=0.65)
+    assert 95 <= task.progress_percent < 98
+    emit("stage_completed", stage="quality")
+    assert task.progress_percent == 97 and task.operation_started is None
+    emit("job_progress", status_key="copy_ja")
+    assert task.progress_percent == 97
+    emit("job_progress", status_key="verify_outputs")
+    assert task.progress_percent == 98
+    emit("stage_skipped", stage="cleanup", reason="keep_all")
+    assert task.detail_key == "verify_outputs"
+    emit("job_progress", status_key="save_results")
+    assert task.progress_percent == 99
+    emit("job_completed", outputs={"ja_srt": "a.srt"})
+    assert task.status == TaskStatus.RUNNING and task.detail_key == "waiting_exit"
+    assert task.log_path == tmp_path / "pipeline.log"
+    assert task.progress_percent == 99 and max(seen) == 99
+    controller._process_finished(exit_code, QProcess.ExitStatus.NormalExit)
+    application().processEvents()
+    assert task.status == (TaskStatus.COMPLETED if exit_code == 0 else TaskStatus.FAILED)
+    assert seen[-1] == (100 if exit_code == 0 else 99)
+    assert task.operation_started is None
+    task.reset_for_retry()
+    assert not task.outputs and task.log_path is None and not task.job_completed and task.progress_percent == 0
+
+
+def test_zero_exit_without_completion_is_not_success(tmp_path):
+    application()
+    controller = PipelineController()
+    task = video_task(tmp_path / "movie.mp4")
+    controller.tasks = [task]
+    controller.current_task = task
+    controller._apply_event({"event": "job_progress", "status_key": "verify_outputs",
+                             "outputs": {"srt": "partial.srt"}})
+    controller._process_finished(0, QProcess.ExitStatus.NormalExit)
+    assert task.status == TaskStatus.FAILED and task.error_key == "incomplete"
+    assert task.outputs["srt"] == Path("partial.srt") and task.progress_percent == 98
+    application().processEvents()
+
+
+def test_disabled_stages_do_not_overwrite_japanese_status_or_staged_counts(tmp_path):
+    application()
+    controller = PipelineController()
+    task = video_task(tmp_path / "movie.mp4")
+    controller.config = GuiConfig(japanese_only=True, staged_queue=True)
+    controller._runtime_dir = tmp_path / "run"
+    controller._batch_tasks = {task.task_id: task}
+    counts = []
+    controller.staged_progress.connect(lambda *args: counts.append(args))
+    base = {"task_id": task.task_id, "run_id": "run"}
+    controller._apply_event({**base, "event": "stage_completed", "stage": "asr"})
+    for stage in ("translate", "ass", "quality"):
+        controller._apply_event({**base, "event": "stage_skipped", "stage": stage, "reason": "disabled"})
+    assert task.stage == "asr" and task.progress_percent == 60
+    assert counts == [("asr", 1, 1)]
+
+
+def test_timeouts_ignore_duplicate_progress_and_reset_on_real_advance(tmp_path, monkeypatch):
+    import jp2zh_gui.models as models
+    from types import SimpleNamespace
+
+    application()
+    controller = PipelineController()
+    task = video_task(tmp_path / "movie.mp4")
+    controller.current_task = task
+    now = 0
+    monkeypatch.setattr(models, "time", SimpleNamespace(monotonic=lambda: now))
+    controller._apply_event({"event": "stage_started", "stage": "quality"})
+    payload = dict(event="stage_progress", stage="quality", status_key="quality_vad", progress=0.1,
+                   status_args={"current": 1, "total": 10})
+    controller._apply_event(payload)
+    now = 50
+    task.update_elapsed()
+    assert task.warning_level == 0 and task.operation_seconds == 50
+    now = 100
+    controller._apply_event(payload)
+    task.update_elapsed()
+    assert task.warning_level == 1
+    now = 301
+    task.update_elapsed()
+    assert task.warning_level == 2
+    controller._apply_event({**payload, "status_args": {"current": 2, "total": 10}, "progress": 0.2})
+    task.update_elapsed()
+    assert task.operation_seconds == 301 and task.warning_level == 0
+    controller._apply_event({"event": "stage_completed", "stage": "quality"})
+    now = 1000
+    task.update_elapsed()
+    assert task.warning_level == 0 and task.operation_started is None
+    controller._apply_event({"event": "job_progress", "status_key": "copy_ass"})
+    now = 1030
+    task.update_elapsed()
+    assert task.warning_level == 1 and task.operation_seconds == 30
+    controller._apply_event({"event": "job_cancelled"})
+    assert task.warning_level == 0 and task.operation_started is None
+
+
+def test_job_start_and_review_warning_are_visible_before_stage_changes(tmp_path):
+    application()
+    controller = PipelineController()
+    task = video_task(tmp_path / "movie.mp4")
+    controller.current_task = task
+    seen = []
+    controller.task_updated.connect(lambda t: seen.append((t.status, t.log_path, t.review_count)))
+    path = tmp_path / "pipeline.log"
+    controller._apply_event({"event": "job_started", "log_path": str(path)})
+    controller._apply_event({"event": "stage_warning", "review_count": 3})
+    assert seen == [(TaskStatus.RUNNING, path, 0), (TaskStatus.RUNNING, path, 3)]

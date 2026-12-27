@@ -9,6 +9,7 @@ Generate Simplified Chinese, Traditional Chinese, or experimental English subtit
 | **Set up Windows and create your first subtitles** | **[Windows portable user guide](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS-EN.md)** · [Download the latest portable release](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest) |
 | Run from source on Linux or WSL | [Source setup and model downloads](docs/INSTALL-EN.md) |
 | Run a batch or adjust pipeline options | [CLI guide](docs/CLI.md) · [Configuration and defaults](docs/CONFIGURATION.md) (Chinese) |
+| Check why progress stays at 99% | [Current step, task log and diagnostics](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS-EN.md#reading-progress-between-95-and-99) |
 | Find troubleshooting, model comparisons, or development notes | [Documentation index](docs/README.md) |
 
 ## Desktop GUI

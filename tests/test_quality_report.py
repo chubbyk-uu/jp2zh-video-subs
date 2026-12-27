@@ -368,3 +368,117 @@ def test_staged_quality_metrics_are_idempotent(tmp_path, monkeypatch):
     rows = [json.loads(line) for line in metrics.read_text().splitlines()]
     assert len(rows) == 1
     assert rows[0]["run_key"] == "same-job-and-input"
+
+
+def test_sweep_matches_independent_overlap_scans_and_does_not_restart_at_zero():
+    import random
+    from quality_report import merged_overlap_seconds
+    from srt_utils import Interval, merge_intervals, overlap_seconds
+
+    rng = random.Random(791)
+    for _ in range(80):
+        def intervals():
+            return merge_intervals([Interval(start, start + rng.random() * 8)
+                                    for start in (rng.randrange(200) for _ in range(rng.randrange(80)))])
+        queries, regions = intervals(), intervals()
+        assert merged_overlap_seconds(queries, regions) == [overlap_seconds(q, regions) for q in queries]
+
+    class Counted(list):
+        reads = 0
+
+        def __getitem__(self, key):
+            self.reads += 1
+            return super().__getitem__(key)
+
+    queries = [Interval(i * 2, i * 2 + 1) for i in range(10000)]
+    regions = Counted(queries)
+    assert merged_overlap_seconds(queries, regions) == [1.0] * 10000
+    assert regions.reads < 6 * len(regions)
+    assert merged_overlap_seconds(queries, [Interval(0, 20000)]) == [1.0] * 10000
+    assert merged_overlap_seconds([Interval(1, 2)], [Interval(0, 1), Interval(2, 3)]) == [0.0]
+
+
+def test_quality_progress_is_opt_in_and_does_not_change_report(tmp_path, capsys, monkeypatch):
+    import quality_report
+
+    args = _report_args(tmp_path)
+    args.ja_srt = args.zh_srt = tmp_path / "ja.srt"
+    args.ja_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nA\n")
+    args.qwen_metadata = tmp_path / "meta.json"
+    args.qwen_metadata.write_text('{"chunks":[{"speech_regions":[[0,3]]}]}')
+    expected = build_report(args)
+    assert not capsys.readouterr().out
+    args.progress = True
+    assert build_report(args) == expected
+    assert capsys.readouterr().out.splitlines() == [
+        "[quality] structure", "[quality] coverage", "[quality] gaps", "[quality] translation",
+    ]
+
+    def segment(*args, chunk_progress):
+        for i in range(1, 1001):
+            chunk_progress(i, 1000)
+        return []
+
+    monkeypatch.setattr(quality_report, "speech_intervals_from_whisperseg_audio", segment)
+    args.qwen_metadata.write_text("{}")
+    args.audio = tmp_path / "audio.wav"
+    args.audio.touch()
+    assert quality_report.speech_intervals_for_report(args, {}) == ([], "whisperseg")
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:2] == ["[quality] vad", "[quality] vad 1/1000"]
+    assert len(lines) <= 102 and lines[-1] == "[quality] vad 1000/1000"
+
+
+def test_whisperseg_progress_includes_partial_chunk():
+    import numpy as np
+    from whisperseg_vad import WhisperSegVAD
+
+    vad = WhisperSegVAD("mock")
+    vad._chunk_samples = 640
+    vad._fe = lambda *a, **kw: SimpleNamespace(input_features=[])
+    vad._session = SimpleNamespace(run=lambda *a: [np.array([[0.0, 0.0]])])
+    seen = []
+    vad.chunk_progress = lambda current, total: seen.append((current, total))
+    assert list(vad._forward(np.zeros(1300, dtype=np.float32))) == [0.5] * 5
+    assert seen == [(1, 3), (2, 3), (3, 3)]
+
+
+def test_metrics_append_preserves_history_and_deduplicates_concurrently(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from quality_report import append_metrics
+
+    path = tmp_path / "metrics.jsonl"
+    prefix = b'{"run_key":"old"}\r\n{"broken"'
+    path.write_bytes(prefix)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(lambda i: append_metrics(path, {"run_key": str(i % 8), "label": "字幕"}), range(48)))
+    append_metrics(path, {"run_key": "old"})
+    append_metrics(path, {"label": "no-key"})
+    data = path.read_bytes()
+    assert data.startswith(prefix + b"\n")
+    records = [json.loads(line) for line in data.splitlines()[2:]]
+    assert len(records) == 9 and records[-1] == {"label": "no-key"}
+    assert {r["run_key"] for r in records[:-1]} == set("01234567")
+
+
+def test_partial_metrics_write_rolls_back_under_lock(tmp_path, monkeypatch):
+    from pathlib import Path
+    import pytest
+    from quality_report import append_metrics
+
+    path = tmp_path / "metrics.jsonl"
+    initial = b'{"run_key":"previous"}\n'
+    path.write_bytes(initial)
+    original = Path.open
+
+    def partial(self, *args, **kwargs):
+        handle = original(self, *args, **kwargs)
+        if self == path and args[:1] == ("a+b",):
+            write = handle.write
+            handle.write = lambda data: write(data[:4])
+        return handle
+
+    monkeypatch.setattr(Path, "open", partial)
+    with pytest.raises(OSError, match="Incomplete metrics"):
+        append_metrics(path, {"run_key": "new"})
+    assert path.read_bytes() == initial

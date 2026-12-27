@@ -478,7 +478,8 @@ def test_process_video_stages_emits_skips_for_resumed_and_disabled_stages(tmp_pa
         log.close()
 
     payloads = [json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()]
-    skipped = [(payload["stage"], payload["reason"]) for payload in payloads]
+    assert [e["status_key"] for e in payloads if e["event"] == "job_progress"] == ["verify_outputs"]
+    skipped = [(p["stage"], p["reason"]) for p in payloads if p["event"] == "stage_skipped"]
     assert skipped == [
         ("asr", "resume"),
         ("translate", "resume"),
@@ -486,7 +487,7 @@ def test_process_video_stages_emits_skips_for_resumed_and_disabled_stages(tmp_pa
         ("quality", "disabled"),
         ("cleanup", "keep_all"),
     ]
-    assert all(payload["event"] == "stage_skipped" for payload in payloads)
+    assert len(payloads) == len(skipped) + 1
     assert all(payload["job_index"] == 2 and payload["job_total"] == 3 for payload in payloads)
 
 
@@ -1956,7 +1957,7 @@ def test_exported_japanese_survives_final_only_cleanup(tmp_path, monkeypatch, bi
                               quality_report=False, no_copy_to_video_dir=not copy, target_language="zh-Hant",
                               resume=False, cleanup_policy="final_only")
     monkeypatch.setattr(pipeline, "build_bilingual_command", lambda *_: ["render"])
-    monkeypatch.setattr(pipeline, "run_stage_command", lambda *_: output.with_suffix(".ass").touch())
+    monkeypatch.setattr(pipeline, "run_stage_command", lambda *_, **kw: output.with_suffix(".ass").touch())
     log = JobLog(work / "pipeline.log")
     try:
         pipeline.process_output_stages(args, video, output, work, audio, source, log,
@@ -2817,3 +2818,222 @@ def test_staged_preflight_failure_retains_task_and_traceback(staged_sample, monk
     staged_sample.stages.clear()
     main()
     assert not staged_sample.stages
+
+
+def test_quality_child_progress_matches_only_known_steps_and_reports_real_counts(tmp_path):
+    script = ("for line in ['structure', 'vad', 'vad 1/4', 'vad 4/4', 'gaps', 'write', 'metrics', "
+              "'bogus', 'write unexpected']: print('[quality]', line)")
+    path = tmp_path / "events"
+    with EventWriter(path) as events, JobLog(tmp_path / "log") as log:
+        run_stage_command("quality", [sys.executable, "-c", script], log, events, CancellationToken(),
+                          tmp_path / "sample.mp4", 1, 1)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    progress = [row for row in rows if row["event"] == "stage_progress"]
+    assert [p["status_key"] for p in progress] == [
+        "quality_structure", "quality_vad", "quality_vad", "quality_vad",
+        "quality_gaps", "quality_write", "quality_metrics",
+    ]
+    assert progress[2]["status_args"] == {"current": 1, "total": 4}
+    values = [r["progress"] for r in progress]
+    assert values == sorted(values) and values[-1] < 1
+    assert rows[-1]["event"] == "stage_completed"
+
+
+@pytest.mark.parametrize("failure", ["quality", "copy", "corruption", "cleanup", "cancel", "receipt"])
+def test_output_failures_leave_subtitles_retryable(staged_sample, monkeypatch, failure):
+    import errno
+    import video_to_zh_srt as pipeline
+
+    sample = staged_sample
+    sys.argv.remove("--no-copy-to-video-dir")
+    sys.argv.extend(["--quality-report", "--cleanup-policy", "final_only", "--output-japanese"])
+    cancel = sample.video.parent / "cancel"
+    sys.argv.extend(["--cancel-file", str(cancel)])
+    real_stage = pipeline.run_stage_command
+    real_copy = pipeline.atomic_copy_file
+    real_write = pipeline.atomic_write_json
+    faulty = True
+
+    def run_stage(stage, command, *args, **kwargs):
+        if stage != "quality":
+            return real_stage(stage, command, *args, **kwargs)
+        if faulty and failure == "quality":
+            raise OSError(errno.ENOSPC, "full")
+        Path(command[command.index("--output") + 1]).write_text("report")
+        sample.stages.append(stage)
+
+    def copy(src, dst):
+        if faulty and dst.parent == sample.video.parent:
+            if failure == "copy":
+                raise PermissionError(errno.EACCES, "access denied")
+            if failure == "corruption":
+                dst.write_text("truncated")
+                return
+            if failure == "cancel":
+                cancel.touch()
+        real_copy(src, dst)
+
+    def save(path, data):
+        if faulty and failure == "receipt" and path.name.endswith(".finished.json"):
+            raise OSError(errno.ENOSPC, "full")
+        real_write(path, data)
+
+    monkeypatch.setattr(pipeline, "run_stage_command", run_stage)
+    monkeypatch.setattr(pipeline, "atomic_copy_file", copy)
+    monkeypatch.setattr(pipeline, "atomic_write_json", save)
+    with monkeypatch.context() as patch:
+        if failure == "cleanup":
+            def fail(*_):
+                raise PermissionError(errno.EACCES, "denied")
+            patch.setattr(pipeline, "cleanup_intermediate_files", fail)
+        if failure in ("quality", "receipt"):
+            with pytest.raises(OSError) as exc:
+                pipeline.main()
+            assert exc.value.errno == errno.ENOSPC
+        else:
+            with pytest.raises(SystemExit) as exc:
+                pipeline.main()
+            assert exc.value.code == (130 if failure == "cancel" else 1)
+    rows = [json.loads(line) for line in sample.events.read_text().splitlines()]
+    names = [r["event"] for r in rows]
+    assert ("job_cancelled" if failure == "cancel" else "job_failed") in names
+    assert "job_completed" not in names and not list(sample.work.glob("*.finished.json"))
+    assert sample.output.is_file()
+    if failure != "receipt":
+        assert (sample.work / "sample.wav").exists()
+    steps = [r["status_key"] for r in rows if r["event"] == "job_progress"]
+    assert steps[-1] == {"quality": "prepare_quality", "copy": "copy_srt", "corruption": "verify_outputs",
+                         "cancel": "copy_srt", "cleanup": "cleanup", "receipt": "save_results"}[failure]
+    faulty = False
+    cancel.unlink(missing_ok=True)
+    sample.stages.clear()
+    pipeline.main()
+    assert sample.stages == (["quality"] if failure == "quality" else [])
+    assert (sample.video.parent / "sample.zh-s.srt").read_bytes() == sample.output.read_bytes()
+    assert not (sample.work / "sample.wav").exists()
+    assert list(sample.work.glob("*.finished.json"))
+    rows = [json.loads(line) for line in sample.events.read_text().splitlines()]
+    steps = [r["status_key"] for r in rows if r["event"] == "job_progress"]
+    if failure in ("cleanup", "receipt"):
+        assert steps == ["cleanup", "save_results"]
+        assert not list(sample.work.glob("*.cleanup.json"))
+    else:
+        assert steps == ["prepare_quality", "export_ja", "copy_srt", "copy_ja", "verify_outputs", "cleanup", "save_results"]
+    assert rows[-2]["event"] == "job_completed"
+    log = (sample.work / "pipeline.log").read_text()
+    assert "[output] verify_outputs finished" in log and "[output] save_results finished" in log
+
+
+@pytest.mark.parametrize("kind,writable,transient", [
+    (32, True, True), (33, True, True), (5, False, False), (5, True, True), (112, True, False),
+])
+def test_atomic_copy_only_retries_likely_lock_errors(tmp_path, monkeypatch, kind, writable, transient):
+    from types import SimpleNamespace
+    import atomic_io
+
+    monkeypatch.setattr(atomic_io, "os", SimpleNamespace(name="nt", W_OK=2, access=lambda *_: writable))
+
+    source, dest = tmp_path / "source", tmp_path / "dest"
+    source.write_text("new")
+    dest.write_text("old")
+    replace = Path.replace
+    attempts = []
+
+    def locked(path, destination):
+        attempts.append(path)
+        if len(attempts) < 3:
+            error = PermissionError("locked")
+            error.winerror = kind
+            raise error
+        return replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", locked)
+    monkeypatch.setattr(atomic_io.time, "sleep", lambda _: None)
+    if transient:
+        atomic_io.atomic_copy_file(source, dest)
+        assert dest.read_text() == "new" and len(attempts) == 3
+    else:
+        with pytest.raises(PermissionError):
+            atomic_io.atomic_copy_file(source, dest)
+        assert dest.read_text() == "old" and len(attempts) == 1
+    assert not list(tmp_path.glob("*.part"))
+
+
+@pytest.mark.parametrize("changed", ["untouched", "intermediate", "output", "cancel"])
+def test_cleanup_recovery_validates_outputs_and_never_deletes_replaced_files(staged_sample, monkeypatch, changed):
+    import video_to_zh_srt as pipeline
+
+    sample = staged_sample
+    sys.argv.extend(["--cleanup-policy", "final_only"])
+    original = pipeline.retry_busy
+    intermediate = sample.work / "sample.ja.srt"
+    token = sample.video.parent / "cancel"
+    sys.argv.extend(["--cancel-file", str(token)])
+
+    def interrupt(action, *, target=None):
+        if target == intermediate:
+            if changed == "cancel":
+                token.touch()
+            else:
+                raise PermissionError("locked")
+        original(action, target=target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "retry_busy", interrupt)
+        with pytest.raises(SystemExit) as exc:
+            pipeline.main()
+        assert exc.value.code == (130 if changed == "cancel" else 1)
+    token.unlink(missing_ok=True)
+    assert not (sample.work / "sample.wav").exists()
+    pending = next(sample.work.glob("*.cleanup.json"))
+    assert sample.output.exists() and not list(sample.work.glob("*.finished.json"))
+    sample.stages.clear()
+    foreign = sample.work / "unrelated.txt"
+    foreign.write_text("unrelated")
+    data = json.loads(pending.read_text())
+    data["remaining"][foreign.name] = [0] * 5
+    pipeline.atomic_write_json(pending, data)
+    if changed == "intermediate":
+        intermediate.write_text("changed since interruption")
+        with pytest.raises(SystemExit):
+            pipeline.main()
+        assert intermediate.read_text() == "changed since interruption"
+        assert not sample.stages and pending.exists()
+        assert "Intermediates changed" in (sample.work / "pipeline.log").read_text()
+    else:
+        if changed == "output":
+            sample.output.write_text("changed")
+        pipeline.main()
+        assert ("extract" in sample.stages) == (changed == "output")
+        assert not intermediate.exists() and not pending.exists()
+        assert list(sample.work.glob("*.finished.json"))
+    assert foreign.read_text() == "unrelated"
+
+
+def test_slow_operation_logs_once_without_inventing_event_progress(tmp_path, monkeypatch):
+    import video_to_zh_srt as pipeline
+    from types import SimpleNamespace
+
+    written = threading.Event()
+    done = threading.Event()
+
+    class SlowClock:
+        def wait(self, seconds):
+            if seconds == 30:
+                return False
+            written.set()
+            return done.wait(2)
+
+        def set(self):
+            done.set()
+
+    monkeypatch.setattr(pipeline, "threading", SimpleNamespace(
+        Lock=threading.Lock, Event=SlowClock, Thread=threading.Thread,
+    ))
+    path = tmp_path / "events"
+    with JobLog(tmp_path / "log") as log, EventWriter(path) as events:
+        with pipeline.output_operation(log, events, {}, "verify_outputs", CancellationToken()):
+            assert written.wait(2)
+    assert done.is_set()
+    assert (tmp_path / "log").read_text().count("still running") == 1
+    assert json.loads(path.read_text())["status_key"] == "verify_outputs"

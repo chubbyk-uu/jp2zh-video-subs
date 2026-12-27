@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -73,9 +74,16 @@ STAGE_PROGRESS_RANGES = {
     "extract": (0.00, 0.05),
     "asr": (0.05, 0.60),
     "translate": (0.60, 0.92),
-    "ass": (0.92, 0.96),
-    "quality": (0.96, 0.99),
+    "ass": (0.92, 0.95),
+    "quality": (0.95, 0.97),
     "cleanup": (0.99, 1.00),
+}
+
+
+OUTPUT_PROGRESS = {
+    "prepare_ass": 92, "prepare_quality": 95,
+    "export_ja": 97, "copy_ass": 97, "copy_ja": 97, "copy_srt": 97,
+    "verify_outputs": 98, "cleanup": 99, "save_results": 99, "waiting_exit": 99,
 }
 
 
@@ -317,6 +325,39 @@ class GuiTask:
     review_count: int = 0
     no_japanese_cues: bool = False
     gpu_interrupted: bool = False
+    log_path: Path | None = None
+    error_code: str = ""
+    job_completed: bool = False
+    operation_started: float | None = None
+    last_advance: float | None = None
+    operation_seconds: int = 0
+    warning_level: int = 0
+    diagnostics: dict = field(default_factory=dict)
+
+    def track_operation(self, *, restart: bool, advanced: bool) -> None:
+        """Measure only active output work, never time spent at a staged queue barrier."""
+        now = time.monotonic()
+        if restart or self.operation_started is None:
+            self.operation_started = now
+            self.operation_seconds = 0
+        if restart or advanced or self.last_advance is None:
+            self.last_advance = now
+            self.warning_level = 0
+
+    def stop_operation(self) -> None:
+        if self.operation_started is not None:
+            self.operation_seconds = int(time.monotonic() - self.operation_started)
+        self.operation_started = self.last_advance = None
+        self.warning_level = 0
+
+    def update_elapsed(self) -> None:
+        if self.operation_started is None or self.last_advance is None:
+            return
+        now = time.monotonic()
+        self.operation_seconds = int(now - self.operation_started)
+        idle = now - self.last_advance
+        slow, prolonged = (90, 300) if self.detail_key == "quality_vad" else (30, 120)
+        self.warning_level = int(idle >= slow) + int(idle >= prolonged)
 
     @property
     def source_available(self) -> bool:
@@ -329,6 +370,8 @@ class GuiTask:
     def progress_percent(self) -> int:
         if self.status == TaskStatus.COMPLETED:
             return 100
+        if self.detail_key in OUTPUT_PROGRESS:
+            return OUTPUT_PROGRESS[self.detail_key]
         if self.stage in STAGE_PROGRESS_RANGES:
             start, end = STAGE_PROGRESS_RANGES[self.stage]
             value = start + (end - start) * self.stage_progress
@@ -353,6 +396,21 @@ class GuiTask:
         self.review_count = 0
         self.no_japanese_cues = False
         self.gpu_interrupted = False
+        self.log_path = None
+        self.error_code = ""
+        self.job_completed = False
+        self.stop_operation()
+        self.operation_seconds = 0
+        self.diagnostics.clear()
+
+
+def queue_percent(tasks: list[GuiTask], running: bool = False) -> int:
+    if not tasks:
+        return 0
+    average = round(sum(task.progress_percent for task in tasks) / len(tasks))
+    if running or any(task.status != TaskStatus.COMPLETED for task in tasks):
+        return min(99, average)
+    return average
 
 
 def discover_dropped_videos(paths: Iterable[Path], recursive: bool) -> list[Path]:

@@ -133,6 +133,12 @@ python scripts/video_to_zh_srt.py path/to/videos/ \
 阶段的开始、完成、跳过、失败和取消状态，并带任务/阶段序号。模型内部没有可靠百分比时，
 事件不会伪造百分比。
 
+质量检查的 `stage_progress.status_key` 使用 `quality_*`，重新分析音频时可从
+`status_args.current` 和 `status_args.total` 获取分块进度。额外的 `job_progress` 事件
+用 `status_key` 表示准备、导出、复制、校验、清理或保存记录等操作，不增加阶段总数。
+其中的 `outputs` 只列出当时已生成的字幕。调用方应同时检查 `job_completed` 和进程退出状态。
+GUI 使用系统临时目录中的独立队列目录交换事件与取消请求，任务日志仍在工作目录中。
+
 调用方创建 `--cancel-file` 指定的文件即可请求取消。流水线会终止当前 FFmpeg、ASR 或翻译
 子进程，停止后续阶段和任务，以退出码 130 结束，并保留日志和可用于续跑的中间产物；取消
 音频抽取时产生的不完整 `.part` 文件会删除。调用方应为每次运行使用新的取消文件路径，且

@@ -9,6 +9,7 @@
 | **在 Windows 上安装、下载模型并生成第一份字幕** | **[Windows 绿色版使用手册](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS.md)** · [下载最新绿色版](https://github.com/chubbyk-uu/jp2zh-video-subs/releases/latest) |
 | 在 Linux／WSL 上从源码运行 | [源码安装与模型下载](docs/INSTALL.md) |
 | 批量处理、调整参数或复用中间结果 | [命令行用法](docs/CLI.md) · [配置与默认值](docs/CONFIGURATION.md) |
+| 质量检查停在 99%，想知道程序还在做什么 | [查看当前步骤、任务日志和诊断信息](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS.md#进度停在-95-到-99-时怎么看) |
 | 查看故障处理、模型对比或开发资料 | [全部文档](docs/README.md) |
 
 ## 桌面 GUI

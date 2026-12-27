@@ -6,16 +6,16 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from dataclasses import replace
 from pathlib import Path
-from uuid import uuid4
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 from atomic_io import atomic_write_text
 from pipeline_runtime import is_gpu_memory_error
 
-from .models import GuiConfig, GuiTask, PIPELINE_SCRIPT, PROJECT_ROOT, TaskStatus
+from .models import GuiConfig, GuiTask, PIPELINE_SCRIPT, PROJECT_ROOT, TaskStatus, queue_percent
 from .process_utils import hide_windows_console
 
 
@@ -83,9 +83,17 @@ class PipelineController(QObject):
         self._stop_after_current = False
         self._gpu_memory_failed = False
         self._interrupted_task_ids.clear()
-        runtime_dir = config.work_dir / ".gui" / uuid4().hex
-        runtime_dir.mkdir(parents=True, exist_ok=True)
-        self._runtime_dir = runtime_dir
+        # Poll control events locally even when work/output are on a slow network drive.
+        for task in tasks:
+            if task.status == TaskStatus.WAITING:
+                task.diagnostics = {
+                    "profile_gib": config.vram_profile, "asr": config.asr.value,
+                    "translator": None if config.japanese_only else config.translator.value,
+                    "target": "ja" if config.japanese_only else config.target_language.value,
+                    "staged": config.staged_queue, "quality": config.quality_report,
+                    "copy": config.copy_to_video_dir, "cleanup": config.cleanup_policy.value,
+                }
+        self._runtime_dir = Path(tempfile.mkdtemp(prefix="jp2zh-queue-")).resolve()
         self.running_changed.emit(True)
         if config.staged_queue:
             try:
@@ -262,8 +270,19 @@ class PipelineController(QObject):
         if task is None:
             return
         event = payload.get("event")
+        if payload.get("log_path"):
+            task.log_path = Path(payload["log_path"])
+        if payload.get("error_code"):
+            task.error_code = str(payload["error_code"])
+        previous = task.detail_key, task.stage_progress, task.detail_args.get("current", 0)
         if event == "job_started":
             task.status = TaskStatus.RUNNING
+        elif event == "job_progress":
+            task.status = TaskStatus.RUNNING
+            task.detail_key = str(payload.get("status_key") or "")
+            task.detail_args.clear()
+            task.detail = ""
+            task.outputs.update({key: Path(path) for key, path in payload.get("outputs", {}).items()})
         elif event == "stage_started":
             task.status = TaskStatus.RUNNING
             task.stage = payload.get("stage")
@@ -282,20 +301,25 @@ class PipelineController(QObject):
                 min(1.0, max(0.0, float(payload.get("progress", task.stage_progress)))),
             )
             task.detail_key = str(payload.get("status_key") or task.detail_key)
-            task.detail_args = dict(payload.get("status_args") or task.detail_args)
+            task.detail_args = dict(payload.get("status_args", task.detail_args) or {})
             task.detail = str(payload.get("status") or task.detail)
         elif event in ("stage_completed", "stage_skipped"):
             stage = payload.get("stage")
-            if self.config.japanese_only and event == "stage_skipped" and stage in ("translate", "ass"):
+            if event == "stage_skipped" and (
+                payload.get("reason") in ("disabled", "keep_all")
+                or (self.config.japanese_only and stage in ("translate", "ass"))
+            ):
+                if self._batch_tasks:
+                    self._stage_done.setdefault(stage, set()).add(str(task.task_id))
                 return
             task.stage = stage
             task.stage_index = int(payload.get("stage_index", task.stage_index))
             task.stage_total = int(payload.get("stage_total", task.stage_total))
             task.completed_stages = max(task.completed_stages, task.stage_index)
             task.stage_progress = 1.0
-            task.detail_key = str(payload.get("status_key") or "")
-            task.detail_args = dict(payload.get("status_args") or {})
-            task.detail = str(payload.get("status") or "")
+            task.detail_key = "waiting_next"
+            task.detail_args.clear()
+            task.detail = ""
         elif event == "stage_failed":
             task.error_key = "stage_failed"
             task.error = str(payload.get("error") or "")
@@ -305,10 +329,18 @@ class PipelineController(QObject):
             task.outputs = {key: Path(value) for key, value in payload.get("outputs", {}).items()}
             task.review_count = int(payload.get("review_count", 0))
             task.no_japanese_cues = bool(payload.get("no_japanese_cues", False))
-            if self._batch_tasks:
-                if task.stage is None:
-                    self._fast_completed.add(str(task.task_id))
+            task.job_completed = True
+            if self._batch_tasks and task.stage is None:
+                self._fast_completed.add(str(task.task_id))
+            if self._batch_tasks and any(
+                other is not task and other.status != TaskStatus.COMPLETED for other in self._batch_tasks.values()
+            ):
                 task.status = TaskStatus.COMPLETED
+            else:
+                # The final worker can still crash while releasing resources.
+                task.status = TaskStatus.RUNNING
+                task.detail_key = "waiting_exit"
+                task.detail_args.clear()
         elif event == "stage_warning":
             task.review_count = int(payload.get("review_count", 0))
         elif event == "job_cancelled":
@@ -318,6 +350,18 @@ class PipelineController(QObject):
                 task.status = TaskStatus.FAILED
             task.error_key = "job_failed"
             task.error = str(payload.get("error") or "")
+        if event in ("stage_completed", "stage_skipped", "stage_failed", "stage_cancelled", "job_failed", "job_cancelled"):
+            task.stop_operation()
+        elif event in ("job_progress", "job_completed", "stage_started", "stage_progress"):
+            if task.status == TaskStatus.RUNNING and (
+                event in ("job_progress", "job_completed") or task.stage in ("ass", "quality", "cleanup")
+            ):
+                advanced = (task.stage_progress > previous[1] or task.detail_args.get("current", 0) > previous[2])
+                task.track_operation(restart=task.detail_key != previous[0], advanced=advanced)
+            else:
+                task.stop_operation()
+        elif event not in ("stage_warning", "job_started"):
+            return
         self.task_updated.emit(task)
         if self._batch_tasks and (stage := payload.get("stage")):
             finished = self._stage_done.setdefault(stage, set())
@@ -349,11 +393,12 @@ class PipelineController(QObject):
             return
         task = self.current_task
         if task is not None:
+            task.stop_operation()
             if exit_status == QProcess.ExitStatus.CrashExit:
                 task.status = TaskStatus.FAILED
                 if not task.error:
                     task.error_key = "process_crashed"
-            elif exit_code == 0:
+            elif exit_code == 0 and task.job_completed and not task.error_key:
                 task.status = TaskStatus.COMPLETED
                 task.completed_stages = task.stage_total
                 task.stage_progress = 1.0
@@ -362,7 +407,7 @@ class PipelineController(QObject):
             else:
                 task.status = TaskStatus.FAILED
                 if not task.error:
-                    task.error_key = "exit_code"
+                    task.error_key = "exit_code" if exit_code else "incomplete"
                     task.error_args = {"code": exit_code}
             self.task_updated.emit(task)
         self.process = None
@@ -393,7 +438,11 @@ class PipelineController(QObject):
         for task in self._batch_tasks.values():
             if task.status not in (TaskStatus.RUNNING, TaskStatus.WAITING):
                 continue
-            if cancelled:
+            task.stop_operation()
+            if (task.job_completed and not task.error_key and not self._batch_error
+                    and exit_code == 0 and exit_status == QProcess.ExitStatus.NormalExit):
+                task.status = TaskStatus.COMPLETED
+            elif cancelled:
                 if task.status == TaskStatus.RUNNING:
                     task.status = TaskStatus.CANCELLED
             elif self._gpu_memory_failed and task.status == TaskStatus.RUNNING and not task.error:
@@ -437,11 +486,7 @@ class PipelineController(QObject):
         QTimer.singleShot(0, self._start_next_task)
 
     def _emit_overall_progress(self) -> None:
-        if not self.tasks:
-            self.overall_progress_changed.emit(0)
-            return
-        total = sum(task.progress_percent for task in self.tasks)
-        self.overall_progress_changed.emit(round(total / len(self.tasks)))
+        self.overall_progress_changed.emit(queue_percent(self.tasks, self.is_running))
 
     def _finish_queue(self) -> None:
         self._batch_tasks.clear()

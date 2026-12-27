@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from atomic_io import atomic_copy_file, atomic_write_text
+from atomic_io import atomic_copy_file, atomic_write_text, retry_busy
 from cli_config import (
     add_prefixed_dataclass_arguments,
     apply_config_file,
@@ -111,20 +111,29 @@ class JobLog:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.file = path.open("a", encoding="utf-8")
+        self._lock = threading.Lock()
 
     def print(self, message: str) -> None:
-        print(message, flush=True)
-        self.file.write(message + "\n")
-        self.file.flush()
+        with self._lock:
+            print(message, flush=True)
+            self.file.write(message + "\n")
+            self.file.flush()
 
     def write_raw(self, text: str) -> None:
-        sys.stdout.write(text)
-        sys.stdout.flush()
-        self.file.write(text)
-        self.file.flush()
+        with self._lock:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            self.file.write(text)
+            self.file.flush()
 
     def close(self) -> None:
         self.file.close()
+
+    def __enter__(self) -> JobLog:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
 
 def _terminate_process(proc: subprocess.Popen, timeout: float = 5.0) -> None:
@@ -141,6 +150,10 @@ def _terminate_process(proc: subprocess.Popen, timeout: float = 5.0) -> None:
 
 def _failure_fields(exc: BaseException) -> dict[str, str]:
     fields = {"error": str(exc)}
+    if isinstance(exc, OSError):
+        fields["error_code"] = f"winerror={exc.winerror}" if getattr(exc, "winerror", None) else f"errno={exc.errno}"
+    elif isinstance(exc, subprocess.CalledProcessError):
+        fields["error_code"] = f"exit={exc.returncode}"
     if isinstance(exc, Exception) and is_gpu_memory_error(exc):
         fields["error_key"] = "gpu_memory"
     return fields
@@ -705,8 +718,7 @@ def effective_cleanup_policy(args: argparse.Namespace) -> str:
     return policy or ("delete_audio" if delete_audio else "keep_all")
 
 
-def cleanup_intermediate_files(policy: str, audio: Path, ja_srt: Path, simplified: Path | None = None) -> list[Path]:
-    """Delete only known pipeline intermediates and return the paths actually removed."""
+def cleanup_candidates(policy: str, audio: Path, ja_srt: Path, simplified: Path | None = None) -> list[Path]:
     if policy not in CLEANUP_POLICIES:
         raise ValueError(f"Unknown cleanup policy: {policy}")
     candidates: list[Path] = []
@@ -723,10 +735,20 @@ def cleanup_intermediate_files(policy: str, audio: Path, ja_srt: Path, simplifie
             ja_srt.with_suffix(".anime-text.json"),
         ))
 
+    return candidates
+
+
+def cleanup_intermediate_files(
+    policy: str, audio: Path, ja_srt: Path, simplified: Path | None = None,
+    cancel_token: CancellationToken | None = None,
+) -> list[Path]:
+    """Delete only known pipeline intermediates and return the paths actually removed."""
     removed: list[Path] = []
-    for path in candidates:
+    for path in cleanup_candidates(policy, audio, ja_srt, simplified):
+        if cancel_token:
+            cancel_token.raise_if_cancelled()
         if path.exists():
-            path.unlink()
+            retry_busy(path.unlink, target=path)
             removed.append(path)
     return removed
 
@@ -808,6 +830,7 @@ def job_artifact_paths(
         "ASR framing checkpoint": ja_srt.with_suffix(".frames.json"),
         "quality stage checkpoint": job.job_dir / f"{stem}.{target}.quality-stage.json",
         "final output checkpoint": job.job_dir / f"{stem}.{target}.finished.json",
+        "cleanup checkpoint": cleanup_checkpoint(job, target),
         "Anime text checkpoint": ja_srt.with_suffix(".anime-text.json"),
         "pipeline log": job.job_dir / "pipeline.log",
         "quality report": quality_report_path(job.job_dir, stem, target),
@@ -1401,6 +1424,51 @@ def _stage_fields(video: Path, job_index: int, job_total: int, stage: str) -> di
     }
 
 
+QUALITY_STEPS = {
+    "structure": 0.05, "vad": 0.10, "coverage": 0.55, "gaps": 0.65,
+    "translation": 0.75, "write": 0.85, "metrics": 0.95,
+}
+
+
+@contextmanager
+def output_operation(log: JobLog, events: EventWriter, job: dict, step: str,
+                     cancel_token: CancellationToken, **fields) -> Iterator[None]:
+    """Report a real operation without changing stage indices or signalling fake progress."""
+    cancel_token.raise_if_cancelled()
+    events.emit("job_progress", status_key=step, **job, **fields)
+    started = time.monotonic()
+    stopped = threading.Event()
+
+    def note(message: str) -> None:
+        log.print(f"[output] {step} {message} ({time.monotonic() - started:.2f}s)")
+
+    def slow_log() -> None:
+        interval = 30
+        while not stopped.wait(interval):
+            try:
+                note("still running")
+            except OSError:
+                return
+            interval = 90 if interval == 30 else 120
+
+    note("started")
+    watcher = threading.Thread(target=slow_log, daemon=True)
+    watcher.start()
+    try:
+        yield
+    except BaseException as exc:
+        try:
+            note(f"stopped: {type(exc).__name__}")
+        except OSError:
+            pass
+        raise
+    else:
+        note("finished")
+    finally:
+        stopped.set()
+        watcher.join()
+
+
 def run_stage_command(
     stage: str,
     command: list[str],
@@ -1437,6 +1505,17 @@ def run_stage_command(
 
     def report_output(line: str) -> None:
         nonlocal translation_done
+        if stage == "quality":
+            match = re.fullmatch(r"\[quality\] ([a-z]+)(?: (\d{1,9})/(\d{1,9}))?", line)
+            if match and (step := match[1]) in QUALITY_STEPS:
+                value = QUALITY_STEPS[step]
+                counts = {}
+                if step == "vad" and match[2] and 0 < int(match[2]) <= int(match[3]):
+                    counts = {"current": int(match[2]), "total": int(match[3])}
+                    value += 0.40 * counts["current"] / counts["total"]
+                events.emit("stage_progress", status_key=f"quality_{step}", status_args=counts,
+                            progress=value, **fields)
+            return
         status: str | None = None
         status_key: str | None = None
         status_args: dict[str, int] = {}
@@ -1494,7 +1573,8 @@ def run_stage_command(
 
     try:
         if translation_session is None:
-            run(command, log, cancel_token, report_output)
+            # Keep display-only switches out of artifact/metrics identities.
+            run([*command, "--progress"] if stage == "quality" else command, log, cancel_token, report_output)
         else:
             def report_translation(line: str) -> None:
                 log.print(line)
@@ -2014,6 +2094,33 @@ def finished_job_path(job: VideoJob, target_language: str = TargetLanguage.SIMPL
     return job.job_dir / f"{job.video.stem}.{target_language}.finished.json"
 
 
+def cleanup_checkpoint(job: VideoJob, target: str) -> Path:
+    return job.job_dir / f"{job.video.stem}.{target}.cleanup.json"
+
+
+def raw_intermediates(job: VideoJob, target: str, policy: str) -> tuple[Path, ...]:
+    if target == "ja" or policy != "final_only":
+        return ()
+    raw = job.job_dir / f"{job.video.stem}.{target}.raw.srt"
+    return raw, translation_review_path(raw), raw.with_suffix(".terms.txt"), raw.with_suffix(".json")
+
+
+def cleanup_snapshot(job: VideoJob, target: str, policy: str) -> dict:
+    """Reconstruct paths locally. A saved record never supplies a path for deletion."""
+    stem = job.video.stem
+    simplified = job.job_dir / f"{stem}.zh-s.srt" if target == "zh-Hant" else None
+    files = cleanup_candidates(policy, job.audio, job.job_dir / f"{stem}.ja.srt", simplified)
+    files.extend(raw_intermediates(job, target, policy))
+    snapshot = {}
+    for path in files:
+        try:
+            stat = path.lstat()
+        except FileNotFoundError:
+            continue
+        snapshot[path.name] = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    return snapshot
+
+
 def verify_stage_files(files: dict[Path, dict | None]) -> None:
     """Validate artifacts captured at the producing stage, before consuming them."""
     for path, expected in files.items():
@@ -2046,7 +2153,13 @@ def process_output_stages(
     job_total: int,
     asr_prepared: bool,
     stage_files: dict[Path, dict | None] | None = None,
-) -> None:
+    before_cleanup: Callable[[dict], None] | None = None,
+) -> dict[str, dict]:
+    job = {"video": video, "job_index": job_index, "job_total": job_total}
+
+    def operation(step: str, **fields):
+        return output_operation(log, events, job, step, cancel_token, **fields)
+
     cancel_token.raise_if_cancelled()
     if asr_prepared:
         verify_staged_source(video, audio)
@@ -2061,6 +2174,9 @@ def process_output_stages(
     target_srt = None if target_language == "ja" else output
     review_count = require_translation_review(output)["review_count"] if target_srt else 0
     subtitles = subtitle_output_paths(output, args)
+    ready = {"srt": target_srt} if target_srt else {}
+    artifacts: dict[Path, dict] = {}
+
     def build_artifact(
         stage: str,
         command: list[str],
@@ -2070,26 +2186,35 @@ def process_output_stages(
         *,
         precomputed_inputs: list[dict[str, object]] | None = None,
     ) -> None:
-        if not asr_prepared:
-            run_stage_command(stage, command, log, events, cancel_token, video, job_index, job_total)
-            return
-        inputs = (
-            precomputed_inputs
-            if precomputed_inputs is not None
-            else [hashed_output_identity(path) for path in dependencies if path.is_file()]
-        )
+        inputs = precomputed_inputs
+        if asr_prepared and inputs is None:
+            inputs = [hashed_output_identity(path) for path in dependencies if path.is_file()]
         key = {"command": command, "inputs": inputs}
-        if args.resume:
+        if asr_prepared and args.resume:
             try:
                 previous = read_json_object(manifest)
                 if previous and previous.get("key") == key and output_identity_matches(artifact, previous.get("artifact")):
+                    artifacts[artifact] = previous["artifact"]
                     events.emit("stage_skipped", reason="resume", **_stage_fields(video, job_index, job_total, stage))
                     return
             except (OSError, ValueError):
                 pass
-        manifest.unlink(missing_ok=True)
-        run_stage_command(stage, command, log, events, cancel_token, video, job_index, job_total)
-        atomic_write_json(manifest, {"key": key, "artifact": hashed_output_identity(artifact)})
+        if asr_prepared:
+            manifest.unlink(missing_ok=True)
+        run_stage_command(stage, command, log, events, cancel_token, video, job_index, job_total, emit_completed=False)
+        fields = _stage_fields(video, job_index, job_total, stage)
+        try:
+            cancel_token.raise_if_cancelled()
+            artifacts[artifact] = hashed_output_identity(artifact)
+            if asr_prepared:
+                atomic_write_json(manifest, {"key": key, "artifact": artifacts[artifact]})
+        except PipelineCancelled:
+            events.emit("stage_cancelled", **fields)
+            raise
+        except Exception as exc:
+            events.emit("stage_failed", **_failure_fields(exc), **fields)
+            raise
+        events.emit("stage_completed", **fields)
 
     bilingual_output = subtitles.get("ass")
     if bilingual_output is not None:
@@ -2098,13 +2223,15 @@ def process_output_stages(
         if getattr(args, "colour_by_speaker", False):
             gender = PROJECT_ROOT / "models" / "voice-gender-classifier"
             dependencies.extend((audio, gender / "model.safetensors", gender / "config.json"))
-        build_artifact(
-            "ass",
-            bilingual_command,
-            bilingual_output,
-            job_dir / f"{video.stem}.{target_language}.ass-stage.json",
-            dependencies,
-        )
+        with operation("prepare_ass", outputs=ready):
+            build_artifact(
+                "ass",
+                bilingual_command,
+                bilingual_output,
+                job_dir / f"{video.stem}.{target_language}.ass-stage.json",
+                dependencies,
+            )
+        ready["ass"] = bilingual_output
     else:
         events.emit("stage_skipped", reason="disabled", **_stage_fields(video, job_index, job_total, "ass"))
 
@@ -2124,51 +2251,72 @@ def process_output_stages(
         dependencies = [ja_srt, qwen_metadata, audio]
         if target_srt is not None:
             dependencies.insert(0, target_srt)
-        quality_inputs: list[dict[str, object]] | None = None
-        if asr_prepared:
-            quality_inputs = [hashed_output_identity(path) for path in dependencies if path.is_file()]
-            hashes = [str(item["sha256"]) for item in quality_inputs]
-            metrics_key = hashlib.sha256(json.dumps([quality_command, hashes]).encode("utf-8")).hexdigest()
-            quality_command.extend(("--metrics-key", metrics_key))
-        build_artifact(
-            "quality",
-            quality_command,
-            report_path,
-            job_dir / f"{video.stem}.{target_language}.quality-stage.json",
-            dependencies,
-            precomputed_inputs=quality_inputs,
-        )
+        with operation("prepare_quality", outputs=ready):
+            quality_inputs: list[dict[str, object]] | None = None
+            if asr_prepared:
+                quality_inputs = [hashed_output_identity(path) for path in dependencies if path.is_file()]
+                hashes = [str(item["sha256"]) for item in quality_inputs]
+                metrics_key = hashlib.sha256(json.dumps([quality_command, hashes]).encode("utf-8")).hexdigest()
+                quality_command.extend(("--metrics-key", metrics_key))
+            build_artifact(
+                "quality",
+                quality_command,
+                report_path,
+                job_dir / f"{video.stem}.{target_language}.quality-stage.json",
+                dependencies,
+                precomputed_inputs=quality_inputs,
+            )
         log.print(f"Quality report: {report_path}")
     else:
         events.emit("stage_skipped", reason="disabled", **_stage_fields(video, job_index, job_total, "quality"))
 
-    if asr_prepared:
-        verify_staged_source(video, audio)
-        verify_stage_files(stage_files or {})
     exported_ja = subtitles.get("ja_srt")
     if exported_ja is not None:
-        cancel_token.raise_if_cancelled()
-        atomic_copy_file(ja_srt, exported_ja)
-        log.print(f"Japanese SRT: {exported_ja}")
+        with operation("export_ja", outputs=ready):
+            if asr_prepared:
+                verify_staged_source(video, audio)
+                verify_stage_files(stage_files or {})
+            atomic_copy_file(ja_srt, exported_ja)
+            ready["ja_srt"] = exported_ja
+            log.print(f"Japanese SRT: {exported_ja}")
 
     copies = subtitle_copy_paths(video, subtitles, args)
-    if copies:
-        for key, (source, destination) in copies.items():
-            if destination != source:
-                cancel_token.raise_if_cancelled()
-                same_contents = (asr_prepared and args.resume and destination.is_file()
-                                 and source.stat().st_size == destination.stat().st_size
-                                 and sha256_file(source) == sha256_file(destination))
-                if not same_contents:
-                    atomic_copy_file(source, destination)
-            label = "Japanese SRT" if key == "copy_ja" else (
-                "Bilingual ASS" if bilingual_output is not None else "Translated SRT"
-            )
-            log.print(f"{label} next to video: {destination}")
+    for key, (source, destination) in copies.items():
+        if destination == source:
+            continue
+        step = "copy_ja" if key == "copy_ja" else ("copy_ass" if bilingual_output else "copy_srt")
+        with operation(step, outputs=ready):
+            if asr_prepared and exported_ja is None:
+                verify_staged_source(video, audio)
+                verify_stage_files(stage_files or {})
+            same_contents = (asr_prepared and args.resume and destination.is_file()
+                             and source.stat().st_size == destination.stat().st_size
+                             and sha256_file(source) == sha256_file(destination))
+            if not same_contents:
+                atomic_copy_file(source, destination)
+            log.print(f"Subtitle next to video: {destination}")
 
-    if asr_prepared:
-        verify_staged_source(video, audio)
-        verify_stage_files(stage_files or {})
+    with operation("verify_outputs", outputs=ready):
+        if asr_prepared:
+            verify_staged_source(video, audio)
+            verify_stage_files(stage_files or {})
+        verify_stage_files(artifacts)
+        receipts = {name: hashed_output_identity(path) for name, path in subtitles.items()}
+        if exported_ja is not None and receipts["ja_srt"]["sha256"] != sha256_file(ja_srt):
+            raise RuntimeError(f"Japanese subtitle export does not match source: {exported_ja}")
+        hashes = {path: receipts[name]["sha256"] for name, path in subtitles.items()}
+        for key, (source, destination) in copies.items():
+            cancel_token.raise_if_cancelled()
+            copied = hashed_output_identity(destination)
+            if copied["sha256"] != hashes[source]:
+                raise RuntimeError(f"Subtitle copy does not match source: {destination}")
+            receipts[key] = copied
+        if args.quality_report and not args.skip_quality_report:
+            receipts["quality"] = artifacts[report_path]
+        cancel_token.raise_if_cancelled()
+        if before_cleanup is not None and not review_count and effective_cleanup_policy(args) != "keep_all":
+            before_cleanup(receipts)
+
     cleanup_policy = effective_cleanup_policy(args)
     if review_count and cleanup_policy != "keep_all":
         log.print("Keeping ASR/audio intermediates for translation review and retry.")
@@ -2180,14 +2328,22 @@ def process_output_stages(
         cancel_token.raise_if_cancelled()
         events.emit("stage_started", policy=cleanup_policy, **cleanup_fields)
         try:
-            removed = cleanup_intermediate_files(cleanup_policy, audio, ja_srt,
-                                                 translated_output if translated_output != output else None)
-            if target_srt is not None and asr_prepared and cleanup_policy == "final_only":
-                raw = job_dir / f"{video.stem}.{target_language}.raw.srt"
-                for path in (raw, translation_review_path(raw), raw.with_suffix(".terms.txt"), raw.with_suffix(".json")):
-                    if path.is_file():
-                        path.unlink()
-                        removed.append(path)
+            with operation("cleanup", outputs=ready):
+                removed = cleanup_intermediate_files(
+                    cleanup_policy, audio, ja_srt, translated_output if translated_output != output else None,
+                    cancel_token,
+                )
+                if asr_prepared:
+                    item = VideoJob(job_index, video, output, job_dir, audio)
+                    for path in raw_intermediates(item, target_language, cleanup_policy):
+                        cancel_token.raise_if_cancelled()
+                        if path.is_file():
+                            retry_busy(path.unlink, target=path)
+                            removed.append(path)
+                cancel_token.raise_if_cancelled()
+        except PipelineCancelled:
+            events.emit("stage_cancelled", **cleanup_fields)
+            raise
         except Exception as exc:
             events.emit("stage_failed", policy=cleanup_policy, **_failure_fields(exc), **cleanup_fields)
             raise
@@ -2200,6 +2356,7 @@ def process_output_stages(
         log.print(f"Intermediate Japanese SRT: {ja_srt}")
     else:
         log.print(f"Cleaned intermediate Japanese SRT: {ja_srt}")
+    return receipts
 
 
 class QueueEvents(EventWriter):
@@ -2311,7 +2468,7 @@ def main() -> None:
     parser.add_argument(
         "--quality-vad-backend",
         choices=("auto", "metadata", "whisperseg"),
-        help="VAD source used only by the quality report (default: anime uses whisperseg, others auto)",
+        help="VAD source used only by the quality report (default: auto, prefer ASR speech regions)",
     )
     parser.add_argument(
         "--bilingual",
@@ -2710,10 +2867,14 @@ def main() -> None:
         def extract(job: VideoJob) -> None:
             job_fields = {"video": job.video, "job_index": job.index, "job_total": total}
             stage_fields = _stage_fields(job.video, job.index, total, "extract")
-            events.emit("job_started", **job_fields)
+            events.emit("job_started", log_path=job.job_dir / "pipeline.log", **job_fields)
             events.emit("stage_started", **stage_fields)
             log = JobLog(job.job_dir / "pipeline.log")
             try:
+                if verified_outputs:
+                    stale = cleanup_checkpoint(job, target)
+                    if stale.exists():
+                        retry_busy(stale.unlink, target=stale)
                 if staged:
                     log.print(f"Queue: {job.video.name}, ASR={args.asr}, batch={asr_cfg.batch_size}, "
                               f"text_batch={getattr(asr_cfg, 'text_batch_size', 0) or asr_cfg.batch_size}, "
@@ -2979,6 +3140,25 @@ def main() -> None:
                         job_total=total,
                     )
                 else:
+                    terms_report = terms_reports.get(job.index)
+                    checkpoint = cleanup_checkpoint(job, target)
+
+                    def record_pending(receipts: dict) -> None:
+                        outputs = subtitle_output_paths(job.output, args)
+                        if terms_report is not None:
+                            outputs["terms"] = terms_report
+                        if not args.japanese_only:
+                            if recorded_key["models"][0] != current_translation_model():
+                                raise TranslationSessionError("Translation model changed before cleanup")
+                            receipts["review"] = stage_files[job.index][translation_review_path(job.output)]
+                            if terms_report is not None:
+                                receipts["terms"] = stage_files[job.index][terms_report]
+                        atomic_write_json(checkpoint, {
+                            "key": recorded_key, "receipts": receipts, "review_count": 0,
+                            "outputs": {name: str(path) for name, path in outputs.items()},
+                            "remaining": cleanup_snapshot(job, target, effective_cleanup_policy(args)),
+                        })
+
                     log = JobLog(job.job_dir / "pipeline.log")
                     try:
                         if args.japanese_only:
@@ -2986,14 +3166,13 @@ def main() -> None:
                                         **_stage_fields(job.video, job.index, total, "translate"))
                         elif recorded_key["models"][0] != translation_models[job.index]:
                             raise TranslationSessionError("Translation model changed before final output")
-                        process_output_stages(
+                        verified_receipts = process_output_stages(
                             args, job.video, job.output, job.job_dir, job.audio,
                             job.job_dir / f"{job.video.stem}.ja.srt", log,
-                            events, cancel_token, job.index, total, True, stage_files[job.index],
+                            events, cancel_token, job.index, total, True, stage_files[job.index], record_pending,
                         )
                     finally:
                         log.close()
-                    terms_report = terms_reports.get(job.index)
                 outputs = subtitle_output_paths(job.output, args)
                 review_count = 0 if args.japanese_only else require_translation_review(job.output)["review_count"]
                 if review_count:
@@ -3001,25 +3180,33 @@ def main() -> None:
                 if terms_report is not None:
                     outputs["terms"] = terms_report
                 if recorded_key is not None:
-                    if not args.japanese_only and recorded_key["models"][0] != current_translation_model():
-                        raise TranslationSessionError("Translation model changed before recording results")
-                    receipts = {name: hashed_output_identity(path) for name, path in outputs.items()}
-                    if staged and not args.japanese_only:
-                        receipts["review"] = hashed_output_identity(translation_review_path(job.output))
-                    if staged and not args.japanese_only and receipts["srt"] != stage_files[job.index][job.output]:
-                        raise RuntimeError(f"Translation changed before recording results: {job.output}")
-                    quality_path = quality_report_path(job.job_dir, job.video.stem, target)
-                    if args.quality_report and not args.skip_quality_report:
-                        receipts["quality"] = hashed_output_identity(quality_path)
-                    for name, (_, copied) in subtitle_copy_paths(job.video, outputs, args).items():
-                        receipts[name] = hashed_output_identity(copied)
-                    if recorded_key["source"] != file_stat_identity(job.video):
-                        raise RuntimeError(f"Source video changed before recording results: {job.video}")
-                    atomic_write_json(finished_job_path(job, target), {
-                        "key": recorded_key, "receipts": receipts,
-                        "outputs": {name: str(path) for name, path in outputs.items()},
-                        "review_count": review_count,
-                    })
+                    with JobLog(job.job_dir / "pipeline.log") as log, output_operation(
+                        log, events, job_fields, "save_results", cancel_token, outputs=outputs,
+                    ):
+                        if not args.japanese_only and recorded_key["models"][0] != current_translation_model():
+                            raise TranslationSessionError("Translation model changed before recording results")
+                        receipts = {name: hashed_output_identity(path) for name, path in outputs.items()}
+                        if staged and not args.japanese_only:
+                            receipts["review"] = hashed_output_identity(translation_review_path(job.output))
+                        if staged and not args.japanese_only and receipts["srt"] != stage_files[job.index][job.output]:
+                            raise RuntimeError(f"Translation changed before recording results: {job.output}")
+                        quality_path = quality_report_path(job.job_dir, job.video.stem, target)
+                        if args.quality_report and not args.skip_quality_report:
+                            receipts["quality"] = hashed_output_identity(quality_path)
+                        for name, (_, copied) in subtitle_copy_paths(job.video, outputs, args).items():
+                            receipts[name] = hashed_output_identity(copied)
+                        if any(receipts[name] != item for name, item in verified_receipts.items()):
+                            raise RuntimeError("Verified output changed before recording results")
+                        if recorded_key["source"] != file_stat_identity(job.video):
+                            raise RuntimeError(f"Source video changed before recording results: {job.video}")
+                        cancel_token.raise_if_cancelled()
+                        atomic_write_json(finished_job_path(job, target), {
+                            "key": recorded_key, "receipts": receipts,
+                            "outputs": {name: str(path) for name, path in outputs.items()},
+                            "review_count": review_count,
+                        })
+                        if checkpoint.exists():
+                            retry_busy(checkpoint.unlink, target=checkpoint)
                 cues = srt_cue_count(job.output) if args.japanese_only else None
                 events.emit("job_completed", outputs=outputs, review_count=review_count,
                             no_japanese_cues=cues == 0 if cues is not None else None, **job_fields)
@@ -3031,12 +3218,28 @@ def main() -> None:
                 events.emit("job_failed", **_failure_fields(exc), **job_fields)
                 raise
 
+        def can_continue(exc: Exception) -> bool:
+            if not staged:
+                return args.continue_on_error
+            return (
+                not isinstance(exc, (AsrSessionError, TranslationSessionError, UnsupportedGpuError))
+                and not is_gpu_memory_error(exc)
+                and (not isinstance(exc, OSError) or (exc.errno not in (errno.ENOSPC, errno.EROFS)
+                     and getattr(exc, "winerror", None) not in (39, 112)))
+            )
+
+        recovery_failures = []
         pending_jobs = []
         for job in jobs:
-            matched = False
+            if cancel_token.is_cancelled():
+                events.emit("batch_cancelled", job_total=total)
+                raise SystemExit(130)
+            matched = pending = False
             if verified_outputs and args.resume:
                 try:
-                    record = read_json_object(finished_job_path(job, target))
+                    checkpoint = cleanup_checkpoint(job, target)
+                    pending = checkpoint.is_file()
+                    record = read_json_object(checkpoint if pending else finished_job_path(job, target))
                     if record and args.japanese_only:
                         # v0.1.5 included the inactive translator in Japanese-only keys.
                         record["key"]["settings"].pop("translator", None)
@@ -3068,8 +3271,43 @@ def main() -> None:
                         )
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     matched = False
+            if matched and pending:
+                recovery_fields = {"video": job.video, "job_index": job.index, "job_total": total}
+                events.emit("job_started", log_path=job.job_dir / "pipeline.log", **recovery_fields)
+                try:
+                    with JobLog(job.job_dir / "pipeline.log") as log:
+                        policy = effective_cleanup_policy(args)
+                        saved = record.get("remaining")
+                        with output_operation(log, events, recovery_fields, "cleanup", cancel_token, outputs=outputs):
+                            current = cleanup_snapshot(job, target, policy)
+                            if not isinstance(saved, dict) or any(saved.get(k) != v for k, v in current.items()):
+                                raise RuntimeError("Intermediates changed since cleanup was interrupted. Check the work folder.")
+                            for name in current:
+                                cancel_token.raise_if_cancelled()
+                                path = job.job_dir / name
+                                retry_busy(path.unlink, target=path)
+                        with output_operation(log, events, recovery_fields, "save_results", cancel_token, outputs=outputs):
+                            verify_stage_files({Path(path): receipts[key] for key, path in required.items()})
+                            if record["key"] != finished_job_key(translate_config, job):
+                                raise RuntimeError("Inputs changed while completing interrupted cleanup")
+                            cancel_token.raise_if_cancelled()
+                            record.pop("remaining")
+                            atomic_write_json(finished_job_path(job, target), record)
+                            retry_busy(checkpoint.unlink, target=checkpoint)
+                except PipelineCancelled:
+                    events.emit("job_cancelled", **recovery_fields)
+                    events.emit("batch_cancelled", job_total=total)
+                    raise SystemExit(130) from None
+                except Exception as exc:
+                    _log_failure(job, "cleanup", exc)
+                    events.emit("job_failed", **recovery_fields, **_failure_fields(exc))
+                    if can_continue(exc):
+                        recovery_failures.append((job, exc))
+                        continue
+                    events.emit("batch_failed", job_total=total, **_failure_fields(exc))
+                    raise
             if matched:
-                events.emit("job_completed", outputs=outputs, review_count=record["review_count"],
+                events.emit("job_completed", log_path=job.job_dir / "pipeline.log", outputs=outputs, review_count=record["review_count"],
                             no_japanese_cues=srt_cue_count(job.output) == 0 if args.japanese_only else None,
                             video=job.video, job_index=job.index, job_total=total)
             else:
@@ -3087,10 +3325,7 @@ def main() -> None:
                     release_asr=asr_session.close if asr_session is not None else None,
                     translate=translate if translation_session is not None else None,
                     release_translator=translation_session.close if translation_session is not None else None,
-                    can_continue=lambda exc: not isinstance(exc, (AsrSessionError, TranslationSessionError, UnsupportedGpuError))
-                    and not is_gpu_memory_error(exc)
-                    and (not isinstance(exc, OSError) or (exc.errno not in (errno.ENOSPC, errno.EROFS)
-                         and getattr(exc, "winerror", None) not in (39, 112))),
+                    can_continue=can_continue,
                 )
             else:
                 failures = run_pipeline(
@@ -3104,7 +3339,7 @@ def main() -> None:
             events.emit("batch_failed", job_total=total, **_failure_fields(exc))
             raise
 
-        failed = [(job.video, str(exc)) for job, exc in failures]
+        failed = [(job.video, str(exc)) for job, exc in [*recovery_failures, *failures]]
         for video, error in failed:
             print(f"Failed {video}: {error}", flush=True)
 

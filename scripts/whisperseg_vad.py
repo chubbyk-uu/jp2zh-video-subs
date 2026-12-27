@@ -163,6 +163,7 @@ class WhisperSegVAD:
         self.soft_split_lookback_s = max(0.0, float(soft_split_lookback_s))
         self.force_cpu = bool(force_cpu)
         self.check_cancelled = None
+        self.chunk_progress = None
         self.actual_device = "unloaded"
         self.requested_providers: list[str] = []
         self.providers: list[str] = []
@@ -234,6 +235,8 @@ class WhisperSegVAD:
             feats = self._fe(chunk, sampling_rate=_SAMPLE_RATE, return_tensors="np").input_features
             logits = self._session.run(self._outputs, {self._input: feats})[0][0]
             probs.append(expit(logits[:frames]))
+            if self.chunk_progress is not None:
+                self.chunk_progress(len(probs), (len(audio) + self._chunk_samples - 1) // self._chunk_samples)
         return np.concatenate(probs) if probs else np.zeros(0, dtype=np.float32)
 
     def _natural_speeches(

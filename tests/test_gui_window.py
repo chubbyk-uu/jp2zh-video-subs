@@ -1251,3 +1251,70 @@ def test_pending_queue_survives_temporary_source_unavailability(tmp_path):
         assert third.task_table.item(0, 1).text() == third.tr("Waiting")
     finally:
         third.close()
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_gui_real_operation_timer_and_private_diagnostics(tmp_path, staged, monkeypatch):
+    from jp2zh_gui.models import GuiTask, TaskStatus
+
+    application()
+    settings = window_settings(tmp_path)
+    settings.setValue("probe_device_on_startup", False)
+    window = MainWindow(settings=settings)
+    try:
+        task = GuiTask(tmp_path / "private.mp4", status=TaskStatus.RUNNING, stage="quality",
+                       detail_key="quality_metrics", detail="private dialogue", log_path=tmp_path / "pipeline.log")
+        task.track_operation(restart=True, advanced=False)
+        window.controller.config.staged_queue = staged
+        window.tasks.append(task)
+        window._append_task_row(task)
+        window._track_queue_time(True)
+        assert window._elapsed_timer.isActive()
+        window._update_task_row(task)
+        if staged:
+            window._update_staged_progress("quality", 0, 1)
+            assert "0/1" in window.current_label.text()
+        assert "正在保存质量统计" in window.current_label.text()
+        task.operation_started -= 31
+        task.last_advance -= 31
+        window._refresh_elapsed()
+        assert "31" in window.current_label.text() and "任务日志" in window.current_label.text()
+        assert window.current_label.styleSheet()
+        first_message = window.log_edit.toPlainText()
+        window._refresh_elapsed()
+        assert window.log_edit.toPlainText() == first_message
+        task.detail_key = "copy_ass"
+        task.last_advance -= 100
+        window._refresh_elapsed()
+        assert "占用字幕" in window.current_label.text()
+        window.language_manager.set_language("zh_TW")
+        assert "正在複製雙語字幕" in window.current_label.text()
+        window.language_manager.set_language("en")
+        assert "Copying bilingual subtitles" in window.current_label.text()
+        task.outputs = {"srt": tmp_path / "private.srt"}
+        task.error = "private traceback"
+        task.error_code = "winerror=32"
+        assert "permissions" in window._task_error_text(task)
+        window._last_device_data = {"gpu_name": "RTX", "gpu_free_bytes": 7 * 1024**2, "secret": "private"}
+        diagnostics = window._task_diagnostics(task)
+        assert "private" not in diagnostics and str(tmp_path) not in diagnostics
+        info = json.loads(diagnostics)
+        assert info["gpu_free_mib"] == 7 and info["code"] == "winerror=32"
+        assert info["step"] == "copy_ass" and info["version"] == APP_VERSION
+        actions = {}
+        opened = []
+        class TestMenu(window_module.QMenu):
+            def exec(self, *_):
+                actions.update({action.text(): action for action in self.actions()})
+
+        monkeypatch.setattr(window_module, "QMenu", TestMenu)
+        monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()))
+        window._show_task_context_menu(window.task_table.visualItemRect(window.task_table.item(0, 0)).center())
+        actions["Copy diagnostics"].trigger()
+        assert application().clipboard().text() == diagnostics
+        actions["Open task log"].trigger()
+        assert opened == [str(task.log_path)]
+        window._track_queue_time(False)
+        assert not window._elapsed_timer.isActive() and not window.current_label.styleSheet()
+    finally:
+        window.close()

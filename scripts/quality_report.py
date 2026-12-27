@@ -27,7 +27,6 @@ from srt_utils import (
     compact_text,
     format_time,
     merge_intervals,
-    overlap_seconds,
     srt_gaps,
 )
 
@@ -203,6 +202,7 @@ def speech_intervals_from_whisperseg_audio(
     chunk_threshold: float,
     min_frame_seconds: float,
     audio=None,
+    chunk_progress=None,
 ) -> list[Interval]:
     from whisperseg_vad import WhisperSegVAD, resolve_model_path
 
@@ -219,6 +219,8 @@ def speech_intervals_from_whisperseg_audio(
         max_group_duration_s=max_group,
         chunk_threshold_s=chunk_threshold,
     )
+    if chunk_progress is not None:
+        vad.chunk_progress = chunk_progress
     try:
         groups = vad.segment(audio, 16000)
     finally:
@@ -239,6 +241,12 @@ def speech_intervals_from_whisperseg_audio(
     return merge_intervals(intervals)
 
 
+def report_progress(args: argparse.Namespace, step: str, current: int = 0, total: int = 0) -> None:
+    if getattr(args, "progress", False):
+        counts = f" {current}/{total}" if total else ""
+        print(f"[quality] {step}{counts}", flush=True)
+
+
 def speech_intervals_for_report(
     args: argparse.Namespace,
     qwen_metadata: dict,
@@ -256,6 +264,12 @@ def speech_intervals_for_report(
     if audio_path is None or not audio_path.exists():
         return [], f"{backend}(audio_missing)"
     if backend == "whisperseg":
+        report_progress(args, "vad")
+
+        def chunk_progress(current: int, total: int) -> None:
+            if current == total or current == 1 or current % max(1, (total + 99) // 100) == 0:
+                report_progress(args, "vad", current, total)
+
         return (
             speech_intervals_from_whisperseg_audio(
                 audio_path,
@@ -267,6 +281,7 @@ def speech_intervals_for_report(
                 getattr(args, "whisperseg_max_group", 5.0),
                 getattr(args, "whisperseg_chunk_threshold", 0.5),
                 getattr(args, "whisperseg_min_frame_seconds", 0.1),
+                **({"chunk_progress": chunk_progress} if getattr(args, "progress", False) else {}),
             ),
             "whisperseg",
         )
@@ -326,8 +341,26 @@ def audio_duration(path: Path | None) -> float | None:
             return None
 
 
+def merged_overlap_seconds(queries: list[Interval], regions: list[Interval]) -> list[float]:
+    """Linear sweep of two sorted, disjoint interval lists. A region may span many queries."""
+    result = []
+    first = 0
+    for query in queries:
+        while first < len(regions) and regions[first].end <= query.start:
+            first += 1
+        index = first
+        seconds = 0.0
+        while index < len(regions) and regions[index].start < query.end:
+            item = regions[index]
+            seconds += max(0.0, min(query.end, item.end) - max(query.start, item.start))
+            index += 1
+        result.append(seconds)
+    return result
+
+
 def audio_gap_report(args, ja_entries, qwen_metadata, metrics, max_samples) -> list[str]:
     speech_intervals, backend = speech_intervals_for_report(args, qwen_metadata)
+    report_progress(args, "coverage")
     duration = audio_duration(getattr(args, "audio", None))
     # Metadata bounds give a lower bound when full audio duration is unavailable.
     inferred_end = max([item.end for item in speech_intervals] + [item.end for item in ja_entries] + [0.0])
@@ -335,10 +368,11 @@ def audio_gap_report(args, ja_entries, qwen_metadata, metrics, max_samples) -> l
     gaps = full_span_gaps(ja_entries, span)
     covered = padded_intervals(ja_entries, args.subtitle_pad_seconds)
     total = sum(item.end - item.start for item in speech_intervals)
-    covered_seconds = min(total, sum(overlap_seconds(item, covered) for item in speech_intervals))
-    suspicious = [(gap, overlap_seconds(gap, speech_intervals)) for gap in gaps
-                  if gap.end - gap.start >= args.min_gap_seconds
-                  and overlap_seconds(gap, speech_intervals) >= args.min_speech_seconds]
+    covered_seconds = min(total, sum(merged_overlap_seconds(speech_intervals, covered)))
+    report_progress(args, "gaps")
+    candidates = [gap for gap in gaps if gap.end - gap.start >= args.min_gap_seconds]
+    suspicious = [(gap, seconds) for gap, seconds in zip(candidates, merged_overlap_seconds(candidates, speech_intervals))
+                  if seconds >= args.min_speech_seconds]
     metrics.update(vad_backend=backend, vad_speech_total_s=round(total, 1),
                    vad_speech_uncovered_s=round(max(0.0, total - covered_seconds), 1),
                    vad_speech_coverage=round(covered_seconds / total, 3) if total else None,
@@ -374,6 +408,7 @@ def build_report(args: argparse.Namespace, metrics: dict | None = None) -> str:
     numeric indicators so the caller can append them to a metrics history file."""
     if metrics is None:
         metrics = {}
+    report_progress(args, "structure")
     ja_input = load_subtitles(args.ja_srt)
     zh_input = load_subtitles(args.zh_srt)
     ja_entries = [Entry(c.index, c.start, c.end, c.text) for c in ja_input.cues]
@@ -507,6 +542,7 @@ def build_report(args: argparse.Namespace, metrics: dict | None = None) -> str:
         lines.append("")
 
     if zh_entries:
+        report_progress(args, "translation")
         lines.append(f"[Translated SRT: {target_language}]")
         lines.append(f"entries: {len(zh_entries)}")
         jp_left = [item for item in zh_entries if KANA_RE.search(item.text)]
@@ -614,6 +650,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Append one JSON line of key metrics to this file (history across runs/videos)",
     )
+    parser.add_argument("--progress", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--metrics-key", help=argparse.SUPPRESS)
     parser.add_argument(
         "--metrics-label",
@@ -622,6 +659,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_dataclass_arguments(parser, QualityReportConfig)
     return parser
+
+
+def append_metrics(path: Path, record: dict) -> None:
+    """Deduplicate under the shared lock without copying the entire history on each run."""
+    key = record.get("run_key")
+    encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    with path_locks([path], namespace="metrics", blocking=True):
+        if key and path.is_file():
+            with path.open("rb") as history:
+                for line in history:
+                    try:
+                        candidate = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(candidate, dict) and candidate.get("run_key") == key:
+                        return
+        # One append under the lock. Do not retry a failed buffered flush during close.
+        with path.open("a+b", buffering=0) as output:
+            size = output.seek(0, 2)
+            if size:
+                output.seek(-1, 2)
+                if output.read(1) != b"\n":
+                    encoded = b"\n" + encoded
+            try:
+                if output.write(encoded) != len(encoded):
+                    raise OSError("Incomplete metrics write")
+            except OSError:
+                output.truncate(size)
+                raise
 
 
 def main() -> None:
@@ -633,6 +699,7 @@ def main() -> None:
     metrics: dict = {}
     report = build_report(args, metrics)
     if args.output:
+        report_progress(args, "write")
         args.output.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(args.output, report + "\n")
     print(report)
@@ -647,22 +714,8 @@ def main() -> None:
         metrics_path.parent.mkdir(parents=True, exist_ok=True)
         if args.metrics_key:
             record["run_key"] = args.metrics_key
-        with path_locks([metrics_path], namespace="metrics", blocking=True):
-            previous = metrics_path.read_text(encoding="utf-8") if args.metrics_key and metrics_path.exists() else ""
-            if args.metrics_key:
-                for line in previous.splitlines():
-                    try:
-                        candidate = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(candidate, dict) and candidate.get("run_key") == args.metrics_key:
-                        break
-                else:
-                    delimiter = "\n" if previous and not previous.endswith("\n") else ""
-                    atomic_write_text(metrics_path, previous + delimiter + json.dumps(record, ensure_ascii=False) + "\n")
-            else:
-                with metrics_path.open("a", encoding="utf-8") as file:
-                    file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        report_progress(args, "metrics")
+        append_metrics(metrics_path, record)
         print(f"Metrics recorded: {args.metrics_jsonl}")
 
 

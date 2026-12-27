@@ -161,8 +161,8 @@ python scripts/video_to_zh_srt.py "path/to/input.mp4" --cleanup-policy final_onl
 ```
 
 - `--resume` 校验源视频、阶段输入、模型、配置和产物摘要，再复用有效阶段。改变翻译设置时可保留有效听写结果。缺少对应清单时会重新计算。`--reuse-existing-audio` 则是显式使用已有 WAV 的选项。
-- `--quality-report` 生成结构和覆盖率报告，默认优先使用已有 ASR 语音区间。可用 `--quality-vad-backend` 指定 `metadata`、`whisperseg` 或 `auto`。报告用于定位风险。
-- `--cleanup-policy` 可选 `keep_all`（默认）、`delete_audio` 和 `final_only`。最后一项会清理已知的中间音频和听写文件，保留成品、质检和日志。失败、取消或需复核时保留相关中间产物。
+- `--quality-report` 生成结构和覆盖率报告，默认优先使用已有 ASR 语音区间。可用 `--quality-vad-backend` 指定 `metadata`、`whisperseg` 或 `auto`。报告用于定位风险。每部视频的 `pipeline.log` 用 `[quality]` 标识检查步骤，用 `[output]` 记录导出、复制、校验和清理等操作及用时。
+- `--cleanup-policy` 可选 `keep_all`（默认）、`delete_audio` 和 `final_only`。最后一项会清理已知的中间音频和听写文件，保留成品、质检和日志。清理前失败、取消或需复核时保留相关中间产物。按阶段和仅日文任务清理中断时，可保留工作目录并用 `--resume` 校验成品后继续。
 - 请保留译文旁的 `.review.json`，即使待复核数为零。报告丢失或损坏时，按阶段续跑会尝试从已校验的翻译快照恢复，缺少有效快照时重新翻译。
 - 空译文、假名残留或重复等风险会触发重试。仍需复核时，详情在 `.review.json`，不能恢复的条目可见 `【翻译待复核】` 或 `[Translation needs review]`。重新处理含待复核译文的视频时，即使使用 `--resume` 也会重试翻译。
 
