@@ -118,6 +118,6 @@ use **Copy diagnostics** to keep file paths and subtitle text private.
 
 6. Licenses
 
-- LICENSE contains the MIT license for the original jp2zh-video-subs code.
+- LICENSE contains the GPL-3.0 license for the original jp2zh-video-subs code.
 - THIRD_PARTY_NOTICES.md describes the separate terms for bundled libraries, FFmpeg, adapted code, and models.
-- The MIT project license does not override the non-commercial terms of the GalTransl or Sakura models.
+- The GPL-3.0 project license does not override the non-commercial terms of the GalTransl or Sakura models.

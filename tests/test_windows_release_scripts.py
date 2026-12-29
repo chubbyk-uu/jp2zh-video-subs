@@ -58,14 +58,14 @@ def test_portable_setup_guides_are_current_and_staged():
         assert "Sugoi-14B-Ultra-Q4_K_M.gguf" in guide
 
 
-def test_project_mit_license_is_staged_and_validated():
+def test_project_gpl3_license_is_staged_and_validated():
     stage = script_text("stage-portable.sh")
     prepare = script_text("prepare-release-candidate.sh")
     extract = script_text("extract-release-candidate.sh")
     license_text = (PROJECT_ROOT / "LICENSE").read_text(encoding="utf-8")
 
-    assert license_text.startswith("MIT License\n")
-    assert "jp2zh-video-subs contributors" in license_text
+    assert "GNU GENERAL PUBLIC LICENSE" in license_text
+    assert "Version 3, 29 June 2007" in license_text
     assert '"$package_root/LICENSE"' in stage
     assert '"$package_root/app/LICENSE"' in stage
     assert '"$program_stage"/LICENSE' in prepare
