@@ -4,6 +4,10 @@
 
 ## 常见故障
 
+### 任务完成，但 ASS 里没有对白
+
+如果 ASS 的 `[Events]` 下没有 `Dialogue:` 行，先检查日文 SRT。GalTransl 日志中的 `Translation cache hits: 0/0` 表示翻译器读到 0 条原文。单独看到 `Translation review: 0 cues` 只说明没有待复核条目。使用 Anime Whisper 的 GTX 16 系列用户可按 [Windows 手册](WINDOWS.md#gtx-16-系列字幕为空) 检查听写结果并反馈。
+
 ### 质量检查停在 99%
 
 先看工作目录下对应视频的 `pipeline.log`。旧版可能在复制、清理或等待进程退出时仍显示“质量检查”。仅凭百分比无法判断是否显存不足。带有[分步进度和诊断信息](WINDOWS.md#进度停在-95-到-99-时怎么看)的版本会在日志中标记当前操作。

@@ -63,6 +63,11 @@ Windows 绿色包已内置 **Python、FFmpeg 和 CUDA 运行库**。下载并解
 
 默认使用 **Anime Whisper + GalTransl 7B**，需要支持当前构建架构（标准 Windows 绿色版为 **sm_75 及以上**）的 NVIDIA GPU。
 
+> [!WARNING]
+> **GTX 16 系列兼容性提醒（Windows）**
+>
+> 有 GTX 1660 SUPER 用户反馈，在 v0.1.4 和 v0.1.5 中使用 Anime Whisper 时，任务显示完成，但生成的字幕为空。原因及其他受影响型号仍待确认。建议先用一段有清晰日语对白的短视频测试，再开始批量处理。[排查与反馈方法](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS.md#gtx-16-系列字幕为空)
+
 | 显存档位 | 支持组合与主要策略 |
 | --- | --- |
 | **12 GiB 及以上** | 可选全部兼容 ASR（Anime / Qwen）与翻译模型（GalTransl / Sakura / Sugoi）；批量 24，翻译全 GPU |
@@ -71,7 +76,7 @@ Windows 绿色包已内置 **Python、FFmpeg 和 CUDA 运行库**。下载并解
 | **6 GiB** | Anime + GalTransl（或仅日文）；批量 8，翻译 18 层放 GPU，其余 CPU 分担 |
 | **4 GiB（试用）** | Anime + GalTransl（或仅日文）；批量 4，FP16 对齐，翻译 6 层放 GPU，其余 CPU 分担（较慢） |
 
-> 完整显存准入阈值与实测数据见 [Windows 使用手册 · 显存档位与批量处理](docs/WINDOWS.md#显存档位与批量处理)。
+> 完整显存准入阈值与实测数据见 [Windows 使用手册 · 显存档位与批量处理](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS.md#显存档位与批量处理)。
 
 ## 命令行快速开始
 

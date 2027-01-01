@@ -17,6 +17,7 @@ git diff --check
 
 ## 维护入口
 
+- [GTX 16 空字幕问题跟踪](GTX16_EMPTY_SUBTITLES.md)（待实卡验证）
 - [GUI 与 Windows 验收](GUI_TEST_PLAN.md)
 - [按阶段队列设计、Windows 实测及恢复](STAGED_QUEUE_PLAN.md)
 - [单步与评估工具](STAGE_TOOLS.md)

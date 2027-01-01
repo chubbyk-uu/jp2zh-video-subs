@@ -63,6 +63,11 @@ Input Video
 
 The default pipeline uses **Anime Whisper + GalTransl 7B** on an NVIDIA GPU supported by the runtime build (**sm_75 or newer** for the standard Windows portable package).
 
+> [!WARNING]
+> **GTX 16 series compatibility on Windows**
+>
+> A GTX 1660 SUPER user reported that Anime Whisper jobs finished with empty subtitles in v0.1.4 and v0.1.5. The cause and impact on other GPUs are still under investigation. Test a short clip with clear Japanese dialogue before starting a batch. [Troubleshoot or report empty subtitles](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS-EN.md#empty-subtitles-on-gtx-16-series-cards)
+
 | VRAM profile | Supported combinations & strategy |
 | --- | --- |
 | **12 GiB and above** | All compatible ASR (Anime / Qwen) and translator (GalTransl / Sakura / Sugoi) models; batch 24, full GPU translation |
@@ -71,7 +76,7 @@ The default pipeline uses **Anime Whisper + GalTransl 7B** on an NVIDIA GPU supp
 | **6 GiB** | Anime + GalTransl (or Japanese-only); batch 8, 18 translation layers on GPU, remainder on CPU |
 | **4 GiB (experimental)** | Anime + GalTransl (or Japanese-only); batch 4, FP16 alignment, 6 translation layers on GPU, remainder on CPU (slower) |
 
-> See the [Windows guide for exact free-memory checks and benchmark notes](docs/WINDOWS-EN.md#gpu-memory-profiles-and-batch-processing).
+> See the [Windows guide for exact free-memory checks and benchmark notes](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS-EN.md#gpu-memory-and-queues).
 
 ## CLI Quick Start
 

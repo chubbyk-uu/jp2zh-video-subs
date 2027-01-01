@@ -9,6 +9,11 @@
 
 4 GiB 档要求 sm_75 或更高架构，开始时至少需要 3 GiB 可用显存。翻译速度受 CPU 性能影响。已在 16 GiB 显卡上用此档完成两部长片测试，尚未在 4 GiB 实卡上验证。
 
+> [!WARNING]
+> **GTX 16 系列兼容性提醒**
+>
+> 有 GTX 1660 SUPER 用户反馈，v0.1.5 使用 Anime Whisper 时，任务显示完成但字幕为空。原因及其他受影响型号仍待确认。建议先用有清晰日语对白的短片验证日文 SRT。[排查与反馈方法](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS.md#gtx-16-系列字幕为空)
+
 ## Windows 下载与升级
 
 下载全部 `jp2zh-video-subs-windows-x64-cuda-program.7z.*` 分卷，放在同一目录，从 `.7z.001` 开始解压，再运行 `jp2zh-subtitle-tool.exe`。升级请解压到新目录，并将原有 `models` 目录复制过去。程序包内置运行库，模型权重单独下载。用 `SHA256SUMS.parts` 校验分卷，`SHA256SUMS` 校验重组后的整包。[Windows 使用手册](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS.md)
@@ -21,6 +26,11 @@
 - Resume checks detect changed audio, subtitles and invalid review reports. Older jobs may need a fresh transcription on first resume. Existing models can be reused.
 
 The 4 GiB profile requires sm_75 or newer and at least 3 GiB free at startup. Translation speed depends on CPU performance. Two long videos completed on a 16 GiB GPU using this profile. Verification on a physical 4 GiB card is still pending.
+
+> [!WARNING]
+> **GTX 16 series compatibility**
+>
+> A GTX 1660 SUPER user reported that Anime Whisper jobs finished with empty subtitles in v0.1.5. The cause and impact on other GPUs are still under investigation. Check the Japanese SRT on a short clip with clear Japanese dialogue first. [Troubleshoot or report empty subtitles](https://github.com/chubbyk-uu/jp2zh-video-subs/blob/main/docs/WINDOWS-EN.md#empty-subtitles-on-gtx-16-series-cards)
 
 ## Windows download and upgrade
 

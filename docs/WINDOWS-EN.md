@@ -40,6 +40,8 @@ Double-click a completed job or use its context menu to open available review or
 
 ## GPU memory and queues
 
+If you use a GTX 16 series card, check the Japanese transcript of a short clip before running a batch. See [Empty subtitles on GTX 16 series cards](#empty-subtitles-on-gtx-16-series-cards).
+
 | GPU memory profile | Supported models and settings |
 | --- | --- |
 | 12 GiB and above | All compatible ASR and translation models. ASR batch size 24 and full GPU translation |
@@ -56,6 +58,16 @@ All profiles support Japanese-only Anime transcription. The other profiles requi
 
 - **Finish each video** is the default. Each video's subtitles become available when that job finishes.
 - **Process queue by stage** extracts the audio for all runnable jobs, then transcribes, translates, and produces the final files. It reuses models within each stage, so the first result may arrive later. Audio extraction defaults to one worker, with a two-worker option. One worker is recommended for mechanical drives. [Windows measurements and recovery details](development/STAGED_QUEUE_PLAN.md)
+
+## Empty subtitles on GTX 16 series cards
+
+A GTX 1660 SUPER (6 GB) user reported that Anime Whisper jobs finished in Windows portable releases v0.1.4 and v0.1.5, but the ASS file had a format line and no `Dialogue:` lines under `[Events]`. A numerical error during FP16 inference is one possible cause. This has yet to be verified on the card, and the impact on other models is unknown.
+
+1. Choose a short clip with clear Japanese dialogue. Use new work and output folders and turn off **Copy subtitles beside video** and **Resume completed stages** to protect existing subtitles and avoid reusing earlier results.
+2. Select Anime and **Japanese SRT only**. Under **After success**, choose **Keep all intermediate files**. Check the output `.ja.srt` for Japanese text. If the text looks correct and only the translation or ASS is empty, mention that in your report.
+3. If the Japanese SRT is empty, play the WAV in the video's subfolder under the work folder to confirm the dialogue is audible. Look for `[anime-gen]` and `anime done` in that folder's `pipeline.log`. If a `.ja.srt.meta.json` file is available, check whether `entries` is zero and whether the `text` fields in `chunks` repeatedly contain long strings of exclamation marks.
+
+Please report the app version, exact GPU model, driver version, memory profile and your findings in [GitHub Issues](https://github.com/chubbyk-uu/jp2zh-video-subs/issues). Share only relevant log excerpts with paths and dialogue removed. You can leave out the media and full logs.
 
 ## Reading progress between 95% and 99%
 
